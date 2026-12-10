@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Hearthguard</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <canvas id="game"></canvas>
+    <div id="crosshair"></div>
+    <div id="hud-top-left" class="panel">
+      <div class="title">Hearthguard</div>
+      <div>Room <b id="room-name">…</b> <button id="copy-link" title="Copy invite link">Copy invite link</button></div>
+      <div id="status">Connecting…</div>
+      <div id="coords" class="dim"></div>
+    </div>
+    <div id="hud-players" class="panel"></div>
+    <div id="hotbar"></div>
+    <div id="overlay">
+      <div class="card">
+        <h1>Hearthguard</h1>
+        <p class="sub">Phase 1 · Voxel sandbox</p>
+        <p id="overlay-status">Connecting…</p>
+        <button id="play">Click to play</button>
+        <table class="controls">
+          <tr><td>WASD</td><td>Move</td></tr>
+          <tr><td>Space</td><td>Jump</td></tr>
+          <tr><td>Shift</td><td>Sprint</td></tr>
+          <tr><td>Mouse</td><td>Look / orbit camera</td></tr>
+          <tr><td>Left click</td><td>Dig block</td></tr>
+          <tr><td>Right click</td><td>Place block</td></tr>
+          <tr><td>1–7 / wheel</td><td>Choose block</td></tr>
+          <tr><td>Esc</td><td>Release mouse</td></tr>
+        </table>
+        <p class="dim">Share this page's URL so friends join the same room.</p>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
