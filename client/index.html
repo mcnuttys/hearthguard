@@ -16,6 +16,28 @@
       <div id="coords" class="dim"></div>
     </div>
     <div id="hud-players" class="panel"></div>
+    <div id="hud-resources" class="panel">
+      <span class="res"><span class="res-swatch wood"></span>Wood <b id="res-wood">0</b></span>
+      <span class="res"><span class="res-swatch stone"></span>Stone <b id="res-stone">0</b></span>
+      <span id="mode-label" class="dim">Explore · B to build</span>
+    </div>
+    <div id="build-menu" class="panel hidden">
+      <div class="title">Build Mode <span class="dim">(B)</span></div>
+      <div>Mode: <b id="bp-mode">Presets</b></div>
+      <div id="bp-list"></div>
+      <div id="bp-cost"></div>
+      <div id="bp-extra"></div>
+      <div class="bp-actions">
+        <input id="bp-name" type="text" maxlength="48" placeholder="Design name" />
+        <button id="bp-save">Save Design</button>
+        <button id="bp-export">Export JSON</button>
+        <button id="bp-import">Import JSON</button>
+        <button id="bp-delete" title="Delete selected saved blueprint">Delete</button>
+        <input id="import-file" type="file" accept=".json,application/json" hidden />
+      </div>
+      <div class="dim">Esc frees the mouse to use these buttons.</div>
+    </div>
+    <div id="toasts"></div>
     <div id="hotbar"></div>
     <div id="overlay">
       <div class="card">
@@ -31,6 +53,8 @@
           <tr><td>Left click</td><td>Dig block</td></tr>
           <tr><td>Right click</td><td>Place block</td></tr>
           <tr><td>1–7 / wheel</td><td>Choose block</td></tr>
+          <tr><td>B</td><td>Build mode (R rotate, C custom plan)</td></tr>
+          <tr><td>E / hold LMB</td><td>Build-beam on a blueprint</td></tr>
           <tr><td>Esc</td><td>Release mouse</td></tr>
         </table>
         <p class="dim">Share this page's URL so friends join the same room.</p>

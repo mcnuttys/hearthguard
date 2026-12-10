@@ -3,7 +3,7 @@
 Multiplayer co-op medieval-fantasy voxel colony builder / Action-RTS.
 Three.js client + authoritative Node.js server over raw WebSockets (`ws`).
 
-**Current state: Phase 1 — Core networking & infinite voxel sandbox.**
+**Current state: Phase 2 — 3D blueprints, save/load, resource costs & auto-scaffolding** (on top of Phase 1's networked voxel sandbox).
 
 ## Quick start
 
@@ -25,8 +25,24 @@ npm start          # builds the client, then serves it + the WebSocket from http
 
 ## Controls
 
-WASD move · Space jump · Shift sprint · Mouse look (click to lock pointer) · Q/E rotate camera
-Left click dig · Right click place · 1–7 or mouse wheel choose block · Esc release mouse
+WASD move · Space jump · Shift sprint · Mouse look (click to lock pointer) · Esc release mouse (to use menus)
+Left click dig · Right click place · 1–7 or mouse wheel choose block
+
+**Build Mode (B)**
+- 1–9 / wheel pick a preset or saved blueprint · R rotate 90° · Left click place the ghost (green = valid, red = blocked)
+- X cancel the blueprint under the crosshair
+- **C** Custom Plan: 1 = Wood plank, 2 = Cobblestone · Left click add voxel (click-drag = box/wall) · Right click (drag) remove · **Enter** confirm & place
+- Build menu (Esc to free the mouse): name field, **Save Design**, **Export JSON**, **Import JSON**, Delete
+
+**Build-beam:** hold **E** (nearest blueprint in range) or hold **Left click** on a blueprint hologram.
+Voxels are solidified bottom-to-top, each costs 1 Wood (planks) or 1 Stone (cobblestone) from the shared town stockpile.
+
+## Resources
+
+Each room has a shared Town Stockpile, starting at 30 Wood / 20 Stone.
+Digging logs or planks gives +1 Wood; digging stone, cobblestone or sandstone gives +1 Stone.
+Hand-placing planks/cobblestone also costs 1 Wood/Stone (other blocks are free).
+When the stockpile runs out of a resource the beam pauses that block type and the builder sees an `INSUFFICIENT_RESOURCES` notice.
 
 ## Tests
 
@@ -34,19 +50,23 @@ Left click dig · Right click place · 1–7 or mouse wheel choose block · Esc 
 npm test           # shared unit tests: chunk math, RLE codec, binary frames, terrain terracing, physics
 npm run typecheck  # tsc over shared, server and client
 npm start          # (in one terminal) then, in another:
-npm run e2e        # two headless Chrome tabs in one room: same terrain, movement, jump, dig/place sync
+npm run e2e        # runs both browser suites below
+npm run e2e:phase1 # two headless Chrome tabs: same terrain, movement, jump, dig/place sync
+npm run e2e:phase2 # stockpile, custom design + save/refresh/rotate/place, export/import, scaffolding, build-beam
 ```
 
 `npm run e2e` uses `/usr/bin/google-chrome` by default; set `CHROME=/path/to/chrome` to override,
 and pass a base URL to test the dev server instead: `node scripts/e2e.mjs http://localhost:5173`.
-Screenshots are written to `e2e-out/`.
+Screenshots are written to `e2e-out/` (Phase 2: `e2e-out/phase2/`).
 
 ## Layout
 
 ```
 shared/   constants, block IDs, chunk math, seeded noise + terraced terrain generator,
-          voxel physics + raycast, binary/JSON protocol codecs (imported by both sides)
-server/   ws server, Room manager (?room=xyz, max 4), 20 Hz tick, chunk streaming, edit validation
+          voxel physics + raycast, binary/JSON protocol codecs, resources/costs,
+          BlueprintTemplate schema + validation + rotation + presets + scaffolding math
+server/   ws server, Room manager (?room=xyz, max 4), 20 Hz tick, chunk streaming, edit validation,
+          town stockpile, BlueprintManager (placement, overlap checks, scaffolding), build-beam construction
 client/   Vite + Three.js: chunk meshing (face-culled + AO), lighting, follow camera,
           local Commander movement, remote interpolation, dig/place, HUD
 scripts/  e2e two-client browser test
@@ -56,7 +76,25 @@ scripts/  e2e two-client browser test
 
 - **Binary frames** (first byte = opcode): chunk payloads (16³ RLE), chunk unloads,
   20 Hz entity transforms (`Float32Array` of `id,x,y,z,yaw,state`), client pose.
-- **JSON frames**: welcome, player joined/left, dig/place requests, block updates, position corrections.
+- **JSON frames**: welcome, player joined/left, dig/place requests, block updates, position corrections,
+  stockpile, placeBlueprint / blueprintPlaced / blueprintCompleted / blueprintCancelled, beam, notices.
+
+## Blueprint format
+
+Presets and saved/exported designs share one schema (`shared/src/blueprint.ts`):
+
+```json
+{ "id": "custom-…", "name": "Test Hut", "author": "Aldric",
+  "dimensions": { "width": 4, "height": 3, "depth": 2 },
+  "entries": [ { "dx": 0, "dy": 0, "dz": 0, "voxelType": "COBBLE_STONE" }, … ] }
+```
+
+`voxelType` is `WOOD_PLANK` or `COBBLE_STONE`. Max size 24×24×24. Saved designs live in this browser's
+`localStorage` under `hearthguard_saved_blueprints`, so they carry across rooms and sessions.
+
+Scaffolding is a server-side overlay (not world blocks): the outer 1-voxel ring around the blueprint's columns,
+from the ground up to the blueprint's top layer minus one, only in empty cells. It never blocks movement, and its
+cells are kept for Phase 3's climbable navigation graph. It is removed when the blueprint completes.
 
 ## Phase 1 notes / known limits
 
@@ -65,3 +103,5 @@ scripts/  e2e two-client browser test
 - Only edited chunks are stored by the server (plus a bounded cache). Rooms and their edits are dropped
   5 minutes after the last player leaves; nothing is saved to disk yet.
 - World is infinite horizontally and 80 voxels tall.
+- Blueprints, scaffolding and the stockpile are in server memory only (same lifetime as the room).
+- Blueprint cells that overlap terrain are replaced by the beam (costing resources as usual).

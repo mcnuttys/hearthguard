@@ -1,8 +1,11 @@
 import * as THREE from 'three';
 import {
-  BLOCKS, Block, PLACEABLE, PLAYER_EYE, REACH, TICK_MS, commanderOverlapsCell, isDiggable, isReplaceable, isSolid,
-  raycastVoxels, sanitizeRoom, type PlayerInfo, type ServerMessage, type VoxelHit,
+  BEAM_RANGE, BLOCKS, BLOCK_COST, Block, PLACEABLE, PLAYER_EYE, REACH, TICK_MS, commanderOverlapsCell, isDiggable, isReplaceable,
+  isSolid, raycastVoxels, sanitizeRoom, type PlayerInfo, type ServerMessage, type Stockpile, type VoxelHit,
 } from '@hearthguard/shared';
+import { BeamRenderer } from './beam';
+import { BlueprintView } from './blueprintView';
+import { BuildController } from './build';
 import { animateCommander, createCommanderMesh, type CommanderMesh } from './commander';
 import { Connection } from './net';
 import { FollowCamera, LocalCommander, commanderChunkReady, type InputState } from './player';
@@ -53,6 +56,12 @@ const SUN_OFFSET = new THREE.Vector3(-34, 62, -46);
 
 const world = new ClientWorld();
 scene.add(world.group);
+const blueprints = new BlueprintView(world);
+scene.add(blueprints.group);
+const beams = new BeamRenderer();
+scene.add(beams.group);
+/** Which blueprint each Commander (by player id) is channelling its build-beam on. */
+const beamTargets = new Map<number, number>();
 
 // ---------- local Commander ----------
 let selfId = -1;
@@ -102,6 +111,34 @@ const selectSlot = (i: number) => {
 };
 selectSlot(0);
 
+const toastsEl = $('toasts');
+const toastTimers = new WeakMap<HTMLElement, number>();
+function toast(msg: string, kind: 'info' | 'warn' = 'info'): void {
+  // Repeat of the newest message: refresh it instead of stacking duplicates.
+  const lastEl = toastsEl.lastElementChild as HTMLElement | null;
+  const el = lastEl && lastEl.textContent === msg ? lastEl : document.createElement('div');
+  if (el !== lastEl) {
+    el.className = `toast ${kind}`;
+    el.textContent = msg;
+    toastsEl.appendChild(el);
+    while (toastsEl.children.length > 3) toastsEl.firstChild!.remove();
+  }
+  el.style.opacity = '1';
+  clearTimeout(toastTimers.get(el));
+  toastTimers.set(el, window.setTimeout(() => { el.style.opacity = '0'; setTimeout(() => el.remove(), 400); }, 2600));
+}
+const stockpile: Stockpile = { wood: 0, stone: 0 };
+const renderStockpile = (s: Stockpile) => {
+  Object.assign(stockpile, s);
+  $('res-wood').textContent = String(s.wood);
+  $('res-stone').textContent = String(s.stone);
+};
+const flashResource = (r: string) => {
+  const el = $(`res-${r}`).parentElement!;
+  el.classList.add('flash');
+  setTimeout(() => el.classList.remove('flash'), 900);
+};
+
 // ---------- networking ----------
 const net = new Connection(room, params.get('name'), {
   onMessage: (msg: ServerMessage) => {
@@ -114,6 +151,8 @@ const net = new Connection(room, params.get('name'), {
         scene.add(meMesh.root);
         for (const p of msg.players) remotes.add(p);
         renderPlayers();
+        renderStockpile(msg.stockpile);
+        for (const bp of msg.blueprints) blueprints.add(bp);
         setStatus(`Connected as ${msg.name} · loading terrain…`);
         break;
       case 'playerJoined':
@@ -122,10 +161,38 @@ const net = new Connection(room, params.get('name'), {
         break;
       case 'playerLeft':
         remotes.remove(msg.id);
+        beamTargets.delete(msg.id);
+        beams.remove(msg.id);
         renderPlayers();
         break;
       case 'block':
         world.setBlock(msg.x, msg.y, msg.z, msg.b);
+        blueprints.onBlockChanged(msg.x, msg.y, msg.z);
+        break;
+      case 'stockpile':
+        renderStockpile(msg.stockpile);
+        break;
+      case 'blueprintPlaced':
+        blueprints.add(msg.blueprint);
+        if (msg.blueprint.ownerId === selfId) toast(`Blueprint "${msg.blueprint.template.name}" placed. Channel your build-beam (E) to construct it.`);
+        break;
+      case 'blueprintCompleted': {
+        const bp = blueprints.get(msg.id);
+        blueprints.remove(msg.id);
+        if (bp) toast(`"${bp.template.name}" is complete! Scaffolding cleared.`);
+        break;
+      }
+      case 'blueprintCancelled':
+        blueprints.remove(msg.id);
+        break;
+      case 'beam':
+        if (msg.id === null) beamTargets.delete(msg.by);
+        else beamTargets.set(msg.by, msg.id);
+        if (msg.by === selfId && msg.id === null) localBeam = null;
+        break;
+      case 'notice':
+        toast(msg.message, 'warn');
+        if (msg.resource) flashResource(msg.resource);
         break;
       case 'correct':
         me.pos.set(msg.x, msg.y, msg.z);
@@ -140,34 +207,93 @@ const net = new Connection(room, params.get('name'), {
   onChunkUnload: (cx, cy, cz) => world.removeChunk(cx, cy, cz),
   onEntities: (tick, entities) => remotes.ingest(tick, entities),
   onClose: (reason) => {
+    overlayDismissed = false;
     setStatus(`${reason}. Refresh to reconnect.`);
     $('overlay').classList.remove('hidden');
   },
 });
 
+// ---------- build mode ----------
+const build = new BuildController(scene, blueprints, (m) => net.send(m), toast, () => selfInfo?.name ?? 'Commander');
+build.onSaveTarget = () => (bpTarget !== null ? blueprints.get(bpTarget)?.template ?? null : null);
+const modeLabel = $('mode-label');
+const renderMode = () => {
+  modeLabel.textContent = !build.active ? 'Explore · B to build' : build.custom ? 'Build · Custom Plan' : 'Build · Blueprints';
+  hotbar.style.display = build.active ? 'none' : 'flex';
+};
+renderMode();
+
+/** Blueprint this client is channelling its build-beam on (sent to the server on change). */
+let localBeam: number | null = null;
+function setLocalBeam(id: number | null): void {
+  if (id === localBeam) return;
+  localBeam = id;
+  net.send({ t: 'beam', id });
+}
+/** Start the beam on the targeted blueprint, or the nearest one in range. */
+function beamOnTargetOrNearest(): boolean {
+  const id = bpTarget ?? blueprints.nearest(eye(), BEAM_RANGE);
+  if (id === null) { toast('No blueprint within build-beam range.', 'warn'); return false; }
+  setLocalBeam(id);
+  return true;
+}
+
 // ---------- input ----------
 const keys = new Set<string>();
+const typing = (e: Event) => e.target instanceof HTMLInputElement;
 addEventListener('keydown', (e) => {
+  if (typing(e)) return;
   keys.add(e.code);
   if (e.code.startsWith('Digit')) {
     const n = Number(e.code.slice(5));
-    if (n >= 1 && n <= PLACEABLE.length) selectSlot(n - 1);
+    if (build.custom) { if (n === 1) build.setMaterial('WOOD_PLANK'); if (n === 2) build.setMaterial('COBBLE_STONE'); }
+    else if (build.active) { if (n >= 1) build.select(n - 1); }
+    else if (n >= 1 && n <= PLACEABLE.length) selectSlot(n - 1);
+  }
+  if (e.repeat) return;
+  switch (e.code) {
+    case 'KeyB': build.toggle(); renderMode(); break;
+    case 'KeyC': if (build.active) { build.setCustom(!build.custom); renderMode(); } break;
+    case 'KeyR': if (build.active && !build.custom) build.rotate(); break;
+    case 'Enter': if (build.custom) build.confirmPlan(); break;
+    case 'KeyE': beamOnTargetOrNearest(); break;
+    case 'KeyX': if (build.active && bpTarget !== null) net.send({ t: 'cancelBlueprint', id: bpTarget }); break;
   }
   if (e.code === 'Space') e.preventDefault();
 });
-addEventListener('keyup', (e) => keys.delete(e.code));
-addEventListener('blur', () => keys.clear());
+addEventListener('keyup', (e) => {
+  keys.delete(e.code);
+  if (e.code === 'KeyE') setLocalBeam(null);
+});
+addEventListener('blur', () => { keys.clear(); setLocalBeam(null); });
 const locked = () => document.pointerLockElement === canvas;
+let overlayDismissed = false;
 $('play').onclick = () => void canvas.requestPointerLock();
 canvas.addEventListener('click', () => { if (!locked()) void canvas.requestPointerLock(); });
-document.addEventListener('pointerlockchange', () => $('overlay').classList.toggle('hidden', locked()));
+// The big card only shows before the first click (and after a disconnect); afterwards Esc just frees the mouse for the menus.
+document.addEventListener('pointerlockchange', () => {
+  if (locked()) overlayDismissed = true;
+  $('overlay').classList.toggle('hidden', overlayDismissed);
+});
 addEventListener('mousemove', (e) => { if (locked()) followCam.rotate(e.movementX, e.movementY); });
-addEventListener('wheel', (e) => selectSlot(selected + Math.sign(e.deltaY)), { passive: true });
+addEventListener('wheel', (e) => { if (!build.active) selectSlot(selected + Math.sign(e.deltaY)); else if (!build.custom) build.select(build.selected + Math.sign(e.deltaY)); }, { passive: true });
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 canvas.addEventListener('mousedown', (e) => {
   if (!locked()) return;
-  if (e.button === 0) digTarget();
-  else if (e.button === 2) placeTarget();
+  if (build.custom) {
+    if (e.button === 0 && planAddCell) build.beginDrag(planAddCell, 'add');
+    if (e.button === 2 && planRemoveCell) build.beginDrag(planRemoveCell, 'remove');
+    return;
+  }
+  if (e.button === 0) {
+    if (bpTarget !== null) setLocalBeam(bpTarget);
+    else if (build.active) build.placeAtPreview();
+    else digTarget();
+  } else if (e.button === 2 && !build.active) placeTarget();
+});
+addEventListener('mouseup', (e) => {
+  if (build.dragging) build.endDrag(e.button === 2 ? planRemoveCell : planAddCell);
+  if (e.button === 0 && !keys.has('KeyE')) setLocalBeam(null);
 });
 
 const readInput = (): InputState => ({
@@ -179,6 +305,12 @@ const readInput = (): InputState => ({
 
 // ---------- dig / place (client predicts, server confirms or corrects) ----------
 let target: VoxelHit | null = null;
+/** Blueprint whose unbuilt hologram is under the crosshair. */
+let bpTarget: number | null = null;
+let planAddCell: THREE.Vector3 | null = null;
+let planRemoveCell: THREE.Vector3 | null = null;
+const BP_MARK = 254;
+const PLAN_MARK = 253;
 const eye = () => new THREE.Vector3(me.pos.x, me.pos.y + PLAYER_EYE, me.pos.z);
 const withinReach = (x: number, y: number, z: number) => eye().distanceTo(new THREE.Vector3(x + 0.5, y + 0.5, z + 0.5)) <= REACH;
 
@@ -189,8 +321,34 @@ function updateTarget(): void {
   const max = o.distanceTo(eye()) + REACH;
   const hit = raycastVoxels(world.getBlock, o.x, o.y, o.z, dir.x, dir.y, dir.z, max, (id) => id !== Block.AIR && id !== Block.WATER);
   target = hit && withinReach(hit.x, hit.y, hit.z) ? hit : null;
-  highlight.visible = !!target;
-  if (target) highlight.position.set(target.x + 0.5, target.y + 0.5, target.z + 0.5);
+
+  // Blueprint holograms and (in Custom Plan) plan voxels are also ray targets.
+  const getMarked = (x: number, y: number, z: number) => {
+    if (build.custom && build.hasPlanCell(x, y, z)) return PLAN_MARK;
+    const b = world.getBlock(x, y, z);
+    if ((b === Block.AIR || b === Block.WATER) && blueprints.unbuiltOwner(x, y, z) !== undefined) return BP_MARK;
+    return b;
+  };
+  const far = o.distanceTo(eye()) + (build.active ? 40 : REACH + 4);
+  const mhit = raycastVoxels(getMarked, o.x, o.y, o.z, dir.x, dir.y, dir.z, far, (id) => id !== Block.AIR && id !== Block.WATER);
+  bpTarget = mhit && !build.custom && getMarked(mhit.x, mhit.y, mhit.z) === BP_MARK ? blueprints.unbuiltOwner(mhit.x, mhit.y, mhit.z) ?? null : null;
+  if (bpTarget !== null && eye().distanceTo(new THREE.Vector3(mhit!.x + 0.5, mhit!.y + 0.5, mhit!.z + 0.5)) > BEAM_RANGE + 2) bpTarget = null;
+
+  planAddCell = planRemoveCell = null;
+  if (build.custom && mhit) {
+    planAddCell = new THREE.Vector3(mhit.x + mhit.nx, mhit.y + mhit.ny, mhit.z + mhit.nz);
+    if (getMarked(mhit.x, mhit.y, mhit.z) === PLAN_MARK) planRemoveCell = new THREE.Vector3(mhit.x, mhit.y, mhit.z);
+  }
+  if (build.dragging) build.updateDrag(build.custom && planRemoveCell && !planAddCell ? planRemoveCell : planAddCell);
+
+  // Ghost preview rests on the terrain cell in front of the hit face.
+  const previewCell = build.active && !build.custom && bpTarget === null && mhit && getMarked(mhit.x, mhit.y, mhit.z) !== BP_MARK
+    ? new THREE.Vector3(mhit.x + mhit.nx, mhit.y + mhit.ny, mhit.z + mhit.nz) : null;
+  build.updatePreview(previewCell, me.pos);
+
+  const showCell = build.custom ? planAddCell : build.active ? null : target ? new THREE.Vector3(target.x, target.y, target.z) : null;
+  highlight.visible = !!showCell;
+  if (showCell) highlight.position.set(showCell.x + 0.5, showCell.y + 0.5, showCell.z + 0.5);
 }
 
 function dig(x: number, y: number, z: number): boolean {
@@ -202,6 +360,8 @@ function dig(x: number, y: number, z: number): boolean {
 
 function place(x: number, y: number, z: number, b: number): boolean {
   if (!isReplaceable(world.getBlock(x, y, z)) || !withinReach(x, y, z) || commanderOverlapsCell(me.pos, x, y, z)) return false;
+  const cost = BLOCK_COST[b];
+  if (cost && stockpile[cost] <= 0) { toast(`Not enough ${cost}.`, 'warn'); flashResource(cost); return false; }
   world.setBlock(x, y, z, b);
   net.send({ t: 'place', x, y, z, b });
   return true;
@@ -240,12 +400,20 @@ function frame(now: number): void {
     }
   }
 
-  const camRot = (keys.has('KeyQ') ? 1 : 0) - (keys.has('KeyE') ? 1 : 0);
-  if (camRot) followCam.rotate(-camRot * 600 * dt, 0);
   followCam.update(dt, me.pos, world.getBlock);
   remotes.update(dt);
   world.update(6, me.pos);
+  blueprints.update();
+  build.update();
   updateTarget();
+  // Build-beams: local Commander (predicted) + everyone the server reports as channelling.
+  const hand = (p: THREE.Vector3) => new THREE.Vector3(p.x, p.y + 1.15, p.z);
+  if (localBeam !== null && !blueprints.get(localBeam)) localBeam = null;
+  beams.set(selfId, localBeam !== null ? hand(me.pos) : null, localBeam !== null ? blueprints.nextCell(localBeam) : null, now);
+  for (const r of remotes.positions()) {
+    const id = beamTargets.get(r.id);
+    beams.set(r.id, id !== undefined ? hand(new THREE.Vector3(r.x, r.y, r.z)) : null, id !== undefined ? blueprints.nextCell(id) : null, now);
+  }
 
   sun.position.copy(me.pos).add(SUN_OFFSET);
   sun.target.position.copy(me.pos);
@@ -284,5 +452,23 @@ Object.assign(window, {
     },
     hideOverlay: () => $('overlay').classList.add('hidden'),
     isSolid,
+    stockpile: () => ({ ...stockpile }),
+    blueprints: () => blueprints.list(),
+    scaffoldCount: () => blueprints.scaffoldCount,
+    /** Scaffolding cells that are solid in the world (must always be 0: scaffolding is a non-solid overlay). */
+    solidScaffoldCells: () => blueprints.scaffoldCells().filter(([x, y, z]) => isSolid(world.getBlock(x, y, z))).length,
+    isScaffoldOrBlueprint: (x: number, y: number, z: number) => blueprints.isOccupied(x, y, z),
+    build: {
+      state: () => ({ active: build.active, custom: build.custom, rotation: build.rotation, selected: build.selected,
+        entries: build.entries().map((e) => ({ tab: e.tab, name: e.template.name, dims: e.template.dimensions })),
+        plan: build.plan.size, previewOrigin: build.previewOrigin, previewValid: build.previewValid, library: build.library.length }),
+      /** Aim the preview at a cell and place, exactly as a left click would. */
+      placeAt: (x: number, y: number, z: number) => { build.updatePreview(new THREE.Vector3(x, y, z), me.pos); return build.placeAtPreview(); },
+      addPlanBox: (a: number[], b: number[], type: 'WOOD_PLANK' | 'COBBLE_STONE') =>
+        build.addPlanBox(new THREE.Vector3(a[0], a[1], a[2]), new THREE.Vector3(b[0], b[1], b[2]), type),
+      setName: (n: string) => { ($('bp-name') as HTMLInputElement).value = n; },
+    },
+    beam: (id: number | null) => setLocalBeam(id),
+    nearestBlueprint: () => blueprints.nearest(eye(), BEAM_RANGE),
   },
 });

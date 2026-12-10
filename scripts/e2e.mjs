@@ -134,15 +134,20 @@ async function browserCheck() {
   // Find a nearby diggable ground block and an empty cell for a pillar.
   const spot = await a.evaluate(([fx, fy, fz]) => {
     const hg = window.hearthguard;
-    for (const [dx, dz] of [[2, 0], [-2, 0], [0, 2], [0, -2], [2, 2], [-2, -2], [3, 1]]) {
-      const x = fx + dx, z = fz + dz;
-      if (hg.isSolid(hg.getBlock(x, fy - 1, z)) && hg.getBlock(x, fy, z) === 0 && hg.getBlock(x, fy + 1, z) === 0 && hg.getBlock(x, fy + 2, z) === 0) return [x, z];
+    for (let r = 2; r <= 4; r++) for (let dx = -r; dx <= r; dx++) for (let dz = -r; dz <= r; dz++) {
+      if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
+      for (const dy of [0, 1, -1]) {
+        const x = fx + dx, y = fy + dy, z = fz + dz;
+        if (hg.isSolid(hg.getBlock(x, y - 1, z)) && [0, 1, 2].every((h) => hg.getBlock(x, y + h, z) === 0) && [1, 2, 3].every((d) => hg.getBlock(x + d, y, z) === 0))
+          return [x, y, z];
+      }
     }
     return null;
   }, [fx, fy, fz]);
+  if (!spot) console.log('      no spot; A state:', JSON.stringify(await st(a)));
   check('found a free spot next to Commander A', !!spot);
   if (spot) {
-    const [x, z] = spot;
+    const [x, fy, z] = spot;
     const groundBefore = await b.evaluate(([x, y, z]) => window.hearthguard.getBlock(x, y, z), [x, fy - 1, z]);
     await a.evaluate(([x, y, z]) => window.hearthguard.dig(x, y, z), [x, fy - 1, z]);
     await sleep(400);

@@ -1,4 +1,6 @@
+import type { BlueprintInstance, BlueprintTemplate } from './blueprint';
 import { CHUNK_VOLUME } from './constants';
+import type { ResourceType, Stockpile } from './resources';
 
 /**
  * Hybrid protocol.
@@ -143,7 +145,17 @@ export interface PlayerInfo {
 }
 
 export type ServerMessage =
-  | { t: 'welcome'; id: number; room: string; seed: number; tickRate: number; spawn: [number, number, number]; players: PlayerInfo[]; color: number; name: string }
+  | {
+      t: 'welcome'; id: number; room: string; seed: number; tickRate: number; spawn: [number, number, number];
+      players: PlayerInfo[]; color: number; name: string; stockpile: Stockpile; blueprints: BlueprintInstance[];
+    }
+  | { t: 'stockpile'; stockpile: Stockpile }
+  | { t: 'blueprintPlaced'; blueprint: BlueprintInstance }
+  | { t: 'blueprintCompleted'; id: number }
+  | { t: 'blueprintCancelled'; id: number }
+  /** A Commander started (id) or stopped (null) channelling its build-beam. */
+  | { t: 'beam'; by: number; id: number | null }
+  | { t: 'notice'; code: NoticeCode; message: string; resource?: ResourceType }
   | { t: 'playerJoined'; player: PlayerInfo }
   | { t: 'playerLeft'; id: number }
   | { t: 'block'; x: number; y: number; z: number; b: number; by: number }
@@ -152,7 +164,13 @@ export type ServerMessage =
 
 export type ClientMessage =
   | { t: 'dig'; x: number; y: number; z: number }
-  | { t: 'place'; x: number; y: number; z: number; b: number };
+  | { t: 'place'; x: number; y: number; z: number; b: number }
+  /** Either presetId (+ rotation) or a full custom template. */
+  | { t: 'placeBlueprint'; presetId?: string; template?: BlueprintTemplate; rotation: number; origin: [number, number, number] }
+  | { t: 'beam'; id: number | null }
+  | { t: 'cancelBlueprint'; id: number };
+
+export type NoticeCode = 'INSUFFICIENT_RESOURCES' | 'BLUEPRINT_REJECTED' | 'BEAM_OUT_OF_RANGE';
 
 /** Room ids: lowercase letters, digits, '-' and '_' (1-32 chars). */
 export function sanitizeRoom(raw: string | null | undefined): string | null {

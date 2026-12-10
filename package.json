@@ -3,14 +3,20 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "workspaces": ["shared", "server", "client"],
+  "workspaces": [
+    "shared",
+    "server",
+    "client"
+  ],
   "scripts": {
     "dev": "concurrently -k -n server,client -c yellow,cyan \"npm run dev -w server\" \"npm run dev -w client\"",
     "build": "npm run build -w client",
     "start": "npm run build && npm run start -w server",
     "typecheck": "tsc -p shared && tsc -p server && tsc -p client",
     "test": "tsx --test shared/test/*.test.ts",
-    "e2e": "node scripts/e2e.mjs"
+    "e2e": "node scripts/e2e.mjs && node scripts/e2e-phase2.mjs",
+    "e2e:phase1": "node scripts/e2e.mjs",
+    "e2e:phase2": "node scripts/e2e-phase2.mjs"
   },
   "devDependencies": {
     "concurrently": "^9.1.0",

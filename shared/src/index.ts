@@ -6,3 +6,5 @@ export * from './worldgen';
 export * from './physics';
 export * from './raycast';
 export * from './protocol';
+export * from './resources';
+export * from './blueprint';

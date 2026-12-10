@@ -3,10 +3,13 @@ import {
   CHUNKS_PER_TICK, CommanderState, MAX_PLAYERS_PER_ROOM, PLACEABLE, PLAYER_EYE, REACH, SPRINT_SPEED, STREAM_RADIUS,
   TERMINAL_VELOCITY, TICK_MS, TICK_RATE, UNLOAD_MARGIN, BinOp, chunkKey, chunksAround, commanderHitsSolid, commanderOverlapsCell,
   decodePose, encodeChunkUnload, encodeEntities, hashString, isDiggable, isReplaceable, parseChunkKey, toArrayBuffer, toChunk,
-  type ClientMessage, type EntityState, type PlayerInfo, type ServerMessage,
+  BEAM_RANGE, BEAM_RATE, BLOCK_COST, BLUEPRINT_PLACE_RANGE, DIG_REWARD, STARTING_STOCKPILE,
+  type ClientMessage, type EntityState, type NoticeCode, type PlayerInfo, type ResourceType, type ServerMessage, type Stockpile,
 } from '@hearthguard/shared';
+import { BlueprintManager, toWire, type ActiveBlueprint } from './blueprints';
 import { ServerWorld } from './world';
 
+const BLUEPRINT_MAX_HALF = 12;
 const COLORS = [0x4fc3f7, 0xffb74d, 0xba68c8, 0x81c784];
 const MAX_BUFFERED = 2 * 1024 * 1024;
 
@@ -27,10 +30,16 @@ interface Player {
   streamCenter: string;
   editsThisSecond: number;
   editWindowStart: number;
+  /** Blueprint this Commander is channelling its build-beam on, if any. */
+  beamTarget: number | null;
+  beamAcc: number;
+  lastNoticeAt: number;
 }
 
 export class Room {
   readonly world: ServerWorld;
+  readonly blueprints: BlueprintManager;
+  private readonly stockpile: Stockpile = { ...STARTING_STOCKPILE };
   private readonly players = new Map<number, Player>();
   private nextId = 1;
   private tick = 0;
@@ -41,6 +50,7 @@ export class Room {
   constructor(readonly id: string, private readonly log: (msg: string) => void) {
     this.world = new ServerWorld(hashString(`hearthguard:${id}`));
     this.spawn = this.world.findSpawn();
+    this.blueprints = new BlueprintManager(this.world);
   }
 
   get size(): number {
@@ -85,13 +95,14 @@ export class Room {
       id, name, color, ws,
       x: sx + (offset % 2) * 1.5, y: sy, z: sz + Math.floor(offset / 2) * 1.5, yaw: 0, state: CommanderState.Idle,
       lastPoseAt: Date.now(), sentChunks: new Set(), wantedChunks: [], streamCenter: '',
-      editsThisSecond: 0, editWindowStart: Date.now(),
+      editsThisSecond: 0, editWindowStart: Date.now(), beamTarget: null, beamAcc: 0, lastNoticeAt: 0,
     };
     if (commanderHitsSolid(this.world.getBlock, p)) { p.x = sx; p.z = sz; }
     this.players.set(id, p);
     this.send(p, {
       t: 'welcome', id, room: this.id, seed: this.world.seed, tickRate: TICK_RATE, spawn: [p.x, p.y, p.z],
       players: [...this.players.values()].map(info), color, name,
+      stockpile: { ...this.stockpile }, blueprints: this.blueprints.list(),
     });
     this.broadcast({ t: 'playerJoined', player: info(p) }, id);
     this.log(`room ${this.id}: ${name} (#${id}) joined (${this.players.size} online)`);
@@ -138,7 +149,26 @@ export class Room {
   }
 
   private onJson(p: Player, msg: ClientMessage): void {
-    if (msg.t !== 'dig' && msg.t !== 'place') return;
+    switch (msg.t) {
+      case 'dig':
+      case 'place':
+        return this.onEdit(p, msg);
+      case 'placeBlueprint':
+        return this.onPlaceBlueprint(p, msg);
+      case 'beam':
+        return this.setBeam(p, msg.id === null ? null : Number(msg.id));
+      case 'cancelBlueprint': {
+        const bp = this.blueprints.get(Number(msg.id));
+        if (!bp || !this.withinBeamRange(p, bp)) return;
+        this.blueprints.remove(bp.id);
+        this.broadcast({ t: 'blueprintCancelled', id: bp.id });
+        this.stopBeamsOn(bp.id);
+        return;
+      }
+    }
+  }
+
+  private onEdit(p: Player, msg: Extract<ClientMessage, { t: 'dig' | 'place' }>): void {
     const x = Math.floor(Number(msg.x)), y = Math.floor(Number(msg.y)), z = Math.floor(Number(msg.z));
     if (![x, y, z].every(Number.isFinite)) return;
     const reject = () => this.send(p, { t: 'block', x, y, z, b: this.world.getBlock(x, y, z), by: 0 });
@@ -152,17 +182,123 @@ export class Room {
     const current = this.world.getBlock(x, y, z);
 
     let next: number;
+    let reward: ResourceType | undefined;
+    let cost: ResourceType | undefined;
     if (msg.t === 'dig') {
       if (!isDiggable(current)) return reject();
       next = 0;
+      reward = DIG_REWARD[current];
     } else {
       const b = Number(msg.b);
       if (!PLACEABLE.includes(b) || !isReplaceable(current)) return reject();
       for (const other of this.players.values()) if (commanderOverlapsCell(other, x, y, z)) return reject();
+      cost = BLOCK_COST[b];
+      if (cost && this.stockpile[cost] <= 0) {
+        this.notice(p, 'INSUFFICIENT_RESOURCES', `Not enough ${cost} to place that block.`, cost, true);
+        return reject();
+      }
       next = b;
     }
     if (!this.world.setBlock(x, y, z, next)) return reject();
+    if (reward) this.stockpile[reward]++;
+    if (cost) this.stockpile[cost]--;
+    if (reward || cost) this.broadcast({ t: 'stockpile', stockpile: { ...this.stockpile } });
     this.broadcast({ t: 'block', x, y, z, b: next, by: p.id });
+    const bp = this.blueprints.ownerOfCell(x, y, z);
+    if (bp) this.checkComplete(bp);
+  }
+
+  private onPlaceBlueprint(p: Player, msg: Extract<ClientMessage, { t: 'placeBlueprint' }>): void {
+    const o = msg.origin;
+    if (!Array.isArray(o) || o.length !== 3 || !o.every(Number.isInteger)) return this.notice(p, 'BLUEPRINT_REJECTED', 'Invalid origin.');
+    const origin: [number, number, number] = [o[0]!, o[1]!, o[2]!];
+    if (Math.hypot(origin[0] + 0.5 - p.x, origin[1] - p.y, origin[2] + 0.5 - p.z) > BLUEPRINT_PLACE_RANGE + BLUEPRINT_MAX_HALF)
+      return this.notice(p, 'BLUEPRINT_REJECTED', 'Too far away to project that blueprint.');
+    const t = this.blueprints.resolveTemplate(msg.presetId, msg.template, msg.rotation);
+    if (typeof t === 'string') return this.notice(p, 'BLUEPRINT_REJECTED', t);
+    const bp = this.blueprints.place(t, origin, p.id);
+    if (typeof bp === 'string') return this.notice(p, 'BLUEPRINT_REJECTED', bp);
+    this.log(`room ${this.id}: ${p.name} placed blueprint #${bp.id} "${t.name}" (${t.entries.length} voxels, ${bp.scaffolding.length / 3} scaffolding)`);
+    this.broadcast({ t: 'blueprintPlaced', blueprint: toWire(bp) });
+    this.checkComplete(bp); // a blueprint drawn over matching blocks may already be finished
+  }
+
+  // ---------------- build-beam ----------------
+
+  private withinBeamRange(p: Player, bp: ActiveBlueprint): boolean {
+    // Distance from the Commander's eye to the blueprint's bounding box.
+    const ex = p.x, ey = p.y + PLAYER_EYE, ez = p.z;
+    const dx = Math.max(bp.min[0] - ex, 0, ex - bp.max[0]);
+    const dy = Math.max(bp.min[1] - ey, 0, ey - bp.max[1]);
+    const dz = Math.max(bp.min[2] - ez, 0, ez - bp.max[2]);
+    return Math.hypot(dx, dy, dz) <= BEAM_RANGE;
+  }
+
+  private setBeam(p: Player, id: number | null): void {
+    if (id !== null) {
+      const bp = this.blueprints.get(id);
+      if (!bp) return;
+      if (!this.withinBeamRange(p, bp)) return this.notice(p, 'BEAM_OUT_OF_RANGE', 'Move closer to channel the build-beam.', undefined, true);
+    }
+    if (p.beamTarget === id) return;
+    p.beamTarget = id;
+    p.beamAcc = 0;
+    this.broadcast({ t: 'beam', by: p.id, id });
+  }
+
+  private stopBeamsOn(id: number): void {
+    for (const p of this.players.values()) if (p.beamTarget === id) this.setBeam(p, null);
+  }
+
+  private updateBeam(p: Player): void {
+    if (p.beamTarget === null) return;
+    const bp = this.blueprints.get(p.beamTarget);
+    if (!bp || !this.withinBeamRange(p, bp)) return this.setBeam(p, null);
+    p.beamAcc += BEAM_RATE / TICK_RATE;
+    while (p.beamAcc >= 1) {
+      p.beamAcc -= 1;
+      if (!this.buildNext(p, bp)) { p.beamAcc = 0; break; }
+      if (!this.blueprints.get(bp.id)) return; // completed
+    }
+  }
+
+  /** Solidify the lowest unbuilt voxel the town can afford. Returns false if nothing could be built. */
+  private buildNext(p: Player, bp: ActiveBlueprint): boolean {
+    const lacking = new Set<ResourceType>();
+    for (const c of bp.cells) {
+      if (this.world.getBlock(c.x, c.y, c.z) === c.block) continue;
+      let blocked = false;
+      for (const other of this.players.values()) if (commanderOverlapsCell(other, c.x, c.y, c.z)) blocked = true;
+      if (blocked) continue;
+      const cost = BLOCK_COST[c.block];
+      if (cost && this.stockpile[cost] <= 0) { lacking.add(cost); continue; } // pause this block type only
+      this.world.setBlock(c.x, c.y, c.z, c.block);
+      if (cost) this.stockpile[cost]--;
+      this.broadcast({ t: 'block', x: c.x, y: c.y, z: c.z, b: c.block, by: p.id });
+      if (cost) this.broadcast({ t: 'stockpile', stockpile: { ...this.stockpile } });
+      this.checkComplete(bp);
+      return true;
+    }
+    if (lacking.size > 0) {
+      const r = [...lacking].join(' and ');
+      this.notice(p, 'INSUFFICIENT_RESOURCES', `Construction paused: the town needs more ${r}.`, [...lacking][0], true);
+    }
+    return false;
+  }
+
+  private checkComplete(bp: ActiveBlueprint): void {
+    if (!this.blueprints.get(bp.id) || this.blueprints.remaining(bp) > 0) return;
+    this.blueprints.remove(bp.id);
+    this.broadcast({ t: 'blueprintCompleted', id: bp.id });
+    this.log(`room ${this.id}: blueprint #${bp.id} "${bp.template.name}" completed`);
+    this.stopBeamsOn(bp.id);
+  }
+
+  private notice(p: Player, code: NoticeCode, message: string, resource?: ResourceType, throttle = false): void {
+    const now = Date.now();
+    if (throttle && now - p.lastNoticeAt < 1000) return;
+    p.lastNoticeAt = now;
+    this.send(p, { t: 'notice', code, message, ...(resource ? { resource } : {}) });
   }
 
   // ---------------- simulation tick ----------------
@@ -171,6 +307,7 @@ export class Room {
     this.tick++;
     const entities: EntityState[] = [...this.players.values()].map((p) => ({ id: p.id, x: p.x, y: p.y, z: p.z, yaw: p.yaw, state: p.state }));
     const frame = encodeEntities(this.tick, entities);
+    for (const p of this.players.values()) this.updateBeam(p);
     for (const p of this.players.values()) {
       this.streamChunks(p);
       if (p.ws.readyState === p.ws.OPEN) p.ws.send(frame);
