@@ -13,10 +13,11 @@
     "build": "npm run build -w client",
     "start": "npm run build && npm run start -w server",
     "typecheck": "tsc -p shared && tsc -p server && tsc -p client",
-    "test": "tsx --test shared/test/*.test.ts",
-    "e2e": "node scripts/e2e.mjs && node scripts/e2e-phase2.mjs",
+    "test": "tsx --test shared/test/*.test.ts server/test/*.test.ts",
+    "e2e": "node scripts/e2e.mjs && node scripts/e2e-phase2.mjs && node scripts/e2e-phase3.mjs",
     "e2e:phase1": "node scripts/e2e.mjs",
-    "e2e:phase2": "node scripts/e2e-phase2.mjs"
+    "e2e:phase2": "node scripts/e2e-phase2.mjs",
+    "e2e:phase3": "node scripts/e2e-phase3.mjs"
   },
   "devDependencies": {
     "concurrently": "^9.1.0",

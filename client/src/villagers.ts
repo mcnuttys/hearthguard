@@ -1,0 +1,203 @@
+import * as THREE from 'three';
+import { Item, JOB_NAMES, Job, TICK_MS, VillagerState, type VillagerInfo, type VillagerTransform } from '@hearthguard/shared';
+
+const INTERP_DELAY_MS = 110;
+const CAPACITY = 256;
+
+interface Snap { tick: number; x: number; y: number; z: number; yaw: number; job: number; state: number; carried: number }
+interface V {
+  info: VillagerInfo;
+  snaps: Snap[];
+  pos: THREE.Vector3;
+  yaw: number;
+  job: number;
+  state: number;
+  carried: number;
+  phase: number;
+  speed: number;
+  label: THREE.Sprite;
+}
+
+const SKIN = [0xf1c9a5, 0xe0ac83, 0xc68863, 0x9b6a4b];
+const TUNIC: Record<number, number> = { [Job.WORKER]: 0x8b6d3f, [Job.CARPENTER]: 0x3f6e8c };
+const ITEM_COLOR: Record<number, number> = {
+  [Item.LOG]: 0x7a5130, [Item.STONE]: 0x9a948c, [Item.PLANK]: 0xc8955a, [Item.CARPENTER_SAW]: 0xc9ccd6, [Item.FOOTMAN_SWORD]: 0xd8dce6,
+};
+
+type PartName = 'legL' | 'legR' | 'body' | 'apron' | 'armL' | 'armR' | 'head' | 'brim' | 'crown' | 'cap' | 'carry' | 'saw';
+interface PartDef { geo: THREE.BufferGeometry; pivot: [number, number, number]; offset: [number, number, number] }
+
+const PARTS: Record<PartName, PartDef> = {
+  legL: { geo: new THREE.BoxGeometry(0.17, 0.45, 0.2), pivot: [-0.11, 0.45, 0], offset: [0, -0.225, 0] },
+  legR: { geo: new THREE.BoxGeometry(0.17, 0.45, 0.2), pivot: [0.11, 0.45, 0], offset: [0, -0.225, 0] },
+  body: { geo: new THREE.BoxGeometry(0.46, 0.52, 0.3), pivot: [0, 0.71, 0], offset: [0, 0, 0] },
+  apron: { geo: new THREE.BoxGeometry(0.4, 0.46, 0.04), pivot: [0, 0.66, 0.17], offset: [0, 0, 0] },
+  armL: { geo: new THREE.BoxGeometry(0.13, 0.44, 0.15), pivot: [-0.3, 0.93, 0], offset: [0, -0.2, 0] },
+  armR: { geo: new THREE.BoxGeometry(0.13, 0.44, 0.15), pivot: [0.3, 0.93, 0], offset: [0, -0.2, 0] },
+  head: { geo: new THREE.BoxGeometry(0.34, 0.34, 0.32), pivot: [0, 1.15, 0], offset: [0, 0, 0] },
+  brim: { geo: new THREE.BoxGeometry(0.5, 0.05, 0.5), pivot: [0, 1.34, 0], offset: [0, 0, 0] },
+  crown: { geo: new THREE.BoxGeometry(0.3, 0.14, 0.3), pivot: [0, 1.42, 0], offset: [0, 0, 0] },
+  cap: { geo: new THREE.BoxGeometry(0.37, 0.13, 0.37), pivot: [0, 1.36, -0.01], offset: [0, 0, 0] },
+  carry: { geo: new THREE.BoxGeometry(0.36, 0.3, 0.36), pivot: [0, 1.7, 0], offset: [0, 0, 0] },
+  saw: { geo: new THREE.BoxGeometry(0.03, 0.13, 0.46), pivot: [0.3, 0.93, 0], offset: [0, -0.42, 0.2] },
+};
+
+/** Villagers drawn with one InstancedMesh per body part; job-coloured tunics, hats and props. */
+export class VillagerRenderer {
+  readonly group = new THREE.Group();
+  private readonly villagers = new Map<number, V>();
+  private readonly meshes = {} as Record<PartName, THREE.InstancedMesh>;
+  private clockOffset = Infinity;
+  private readonly m = new THREE.Matrix4();
+  private readonly root = new THREE.Matrix4();
+  private readonly tmp = new THREE.Matrix4();
+  private readonly color = new THREE.Color();
+
+  constructor() {
+    for (const [name, def] of Object.entries(PARTS) as Array<[PartName, PartDef]>) {
+      const mat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+      const mesh = new THREE.InstancedMesh(def.geo, mat, CAPACITY);
+      mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(CAPACITY * 3), 3);
+      mesh.count = 0;
+      mesh.castShadow = true;
+      mesh.frustumCulled = false;
+      this.meshes[name] = mesh;
+      this.group.add(mesh);
+    }
+  }
+
+  add(info: VillagerInfo): void {
+    if (this.villagers.has(info.id)) return;
+    const label = makeLabel(info.name, info.job);
+    this.group.add(label);
+    this.villagers.set(info.id, { info, snaps: [], pos: new THREE.Vector3(), yaw: 0, job: info.job, state: 0, carried: 0, phase: info.id, speed: 0, label });
+  }
+
+  promote(id: number, job: number): void {
+    const v = this.villagers.get(id);
+    if (!v) return;
+    v.info.job = job as VillagerInfo['job'];
+    this.group.remove(v.label);
+    v.label = makeLabel(v.info.name, job);
+    this.group.add(v.label);
+  }
+
+  ingest(tick: number, list: VillagerTransform[]): void {
+    // Map server ticks onto the local clock using the smallest observed arrival offset. Snapshots keep their
+    // tick and are timed at render, so a later offset correction shifts the whole buffer together (no jumps).
+    const offset = performance.now() - tick * TICK_MS;
+    this.clockOffset = offset < this.clockOffset ? offset : this.clockOffset + 0.02;
+    for (const s of list) {
+      const v = this.villagers.get(s.id);
+      if (!v) continue;
+      if (v.snaps.length && v.snaps[v.snaps.length - 1]!.tick >= tick) continue;
+      v.snaps.push({ tick, ...s });
+      if (v.snaps.length > 30) v.snaps.shift();
+    }
+  }
+
+  list() {
+    return [...this.villagers.values()].map((v) => ({
+      id: v.info.id, name: v.info.name, job: JOB_NAMES[v.job], state: v.state, carried: v.carried, x: v.pos.x, y: v.pos.y, z: v.pos.z,
+    }));
+  }
+
+  update(dt: number, camera: THREE.Camera, time: number): void {
+    const renderTick = (performance.now() - INTERP_DELAY_MS - this.clockOffset) / TICK_MS;
+    let i = 0;
+    for (const v of this.villagers.values()) {
+      const s = v.snaps;
+      if (s.length === 0) continue;
+      let a = s[s.length - 1]!, b = a;
+      if (renderTick < a.tick) {
+        a = b = s[0]!;
+        for (let k = s.length - 1; k > 0; k--) if (s[k - 1]!.tick <= renderTick) { a = s[k - 1]!; b = s[k]!; break; }
+      }
+      const f = b.tick > a.tick ? Math.min(1, Math.max(0, (renderTick - a.tick) / (b.tick - a.tick))) : 1;
+      const nx = a.x + (b.x - a.x) * f, ny = a.y + (b.y - a.y) * f, nz = a.z + (b.z - a.z) * f;
+      const moved = Math.hypot(nx - v.pos.x, nz - v.pos.z);
+      v.speed = dt > 0 ? v.speed * 0.8 + (moved / dt) * 0.2 : 0;
+      v.pos.set(nx, ny, nz);
+      let dy = b.yaw - v.yaw;
+      dy = Math.atan2(Math.sin(dy), Math.cos(dy));
+      v.yaw += dy * Math.min(1, dt * 12);
+      v.job = b.job; v.state = b.state; v.carried = b.carried;
+      v.phase += dt * (v.speed > 0.3 ? v.speed * 2.6 : 0);
+      this.writeInstance(i++, v, time);
+      v.label.position.set(nx, ny + 2.05, nz);
+      v.label.visible = camera.position.distanceTo(v.pos) < 16;
+    }
+    for (const mesh of Object.values(this.meshes)) {
+      mesh.count = i;
+      mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    }
+  }
+
+  private writeInstance(i: number, v: V, time: number): void {
+    this.root.makeRotationY(v.yaw).setPosition(v.pos);
+    const walk = v.speed > 0.3 ? Math.sin(v.phase) * 0.6 : 0;
+    const working = v.state === VillagerState.HARVESTING || v.state === VillagerState.BUILDING || v.state === VillagerState.CRAFTING;
+    const chop = working ? -1.2 + Math.sin(time * 0.012 + v.info.id) * 0.9 : 0;
+    const carrying = v.carried !== Item.NONE;
+    const carpenter = v.job === Job.CARPENTER;
+    const swing: Record<PartName, number> = {
+      legL: walk, legR: -walk, armL: carrying ? -2.6 : -walk * 0.8, armR: carrying ? -2.6 : working ? chop : walk * 0.8,
+      body: 0, apron: 0, head: 0, brim: 0, crown: 0, cap: 0, carry: 0, saw: working ? chop : walk * 0.8,
+    };
+    const visible: Record<PartName, boolean> = {
+      legL: true, legR: true, body: true, armL: true, armR: true, head: true,
+      apron: carpenter, cap: carpenter, saw: carpenter && !carrying, brim: !carpenter, crown: !carpenter, carry: carrying,
+    };
+    const skin = SKIN[v.info.id % SKIN.length]!;
+    const colors: Record<PartName, number> = {
+      legL: 0x5a4632, legR: 0x5a4632, body: TUNIC[v.job] ?? 0x8b6d3f, armL: TUNIC[v.job] ?? 0x8b6d3f, armR: TUNIC[v.job] ?? 0x8b6d3f,
+      head: skin, apron: 0x6b4226, cap: 0x9c3b2e, brim: 0xd8b45a, crown: 0xcaa24c, carry: ITEM_COLOR[v.carried] ?? 0xffffff, saw: 0xc9ccd6,
+    };
+    for (const name of Object.keys(PARTS) as PartName[]) {
+      const def = PARTS[name];
+      const mesh = this.meshes[name];
+      if (!visible[name]) {
+        this.m.makeScale(0, 0, 0);
+      } else {
+        const bob = name === 'carry' ? Math.sin(time * 0.006 + v.info.id) * 0.03 : 0;
+        this.m.makeTranslation(def.pivot[0], def.pivot[1] + bob, def.pivot[2])
+          .multiply(this.tmp.makeRotationX(swing[name]))
+          .multiply(this.tmp.makeTranslation(def.offset[0], def.offset[1], def.offset[2]));
+        this.m.premultiply(this.root);
+      }
+      mesh.setMatrixAt(i, this.m);
+      mesh.setColorAt(i, this.color.setHex(colors[name]));
+    }
+  }
+
+  get count(): number {
+    return this.villagers.size;
+  }
+
+  summary(): string {
+    const counts = new Map<number, number>();
+    for (const v of this.villagers.values()) counts.set(v.info.job, (counts.get(v.info.job) ?? 0) + 1);
+    return [...counts].map(([j, n]) => `${n} ${JOB_NAMES[j]}${n > 1 ? 's' : ''}`).join(', ');
+  }
+}
+
+function makeLabel(name: string, job: number): THREE.Sprite {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256; canvas.height = 64;
+  const ctx = canvas.getContext('2d')!;
+  ctx.font = 'bold 24px Trebuchet MS, sans-serif';
+  const text = `${name} · ${JOB_NAMES[job]}`;
+  const w = Math.min(250, ctx.measureText(text).width + 20);
+  ctx.fillStyle = 'rgba(40,26,16,0.6)';
+  ctx.beginPath(); ctx.roundRect((256 - w) / 2, 14, w, 36, 10); ctx.fill();
+  ctx.fillStyle = job === Job.CARPENTER ? '#9fd4ff' : '#ffe2a8';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(text, 128, 33);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true }));
+  s.scale.set(1.6, 0.4, 1);
+  s.renderOrder = 10;
+  return s;
+}

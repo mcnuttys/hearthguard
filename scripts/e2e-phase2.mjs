@@ -161,6 +161,8 @@ check('Export JSON downloads a .json file', exportPath.endsWith('.json'), downlo
 await A.screenshot({ path: `${OUT}/1-A-custom-plan.png` });
 
 // ---- 3. Enter places the plan; B sees blueprint + scaffolding ----
+// Since Phase 3, villagers may also pick up resources to help build, so measure the total cost from before placement.
+const resBeforePlace = await hud(B);
 await A.keyboard.press('Enter');
 const gotBp = await waitFor(async () => (await bps(B)).length === 1);
 const bpB = (await bps(B))[0];
@@ -189,13 +191,15 @@ const done = await waitFor(async () => {
   return (await bps(B)).length === 0;
 }, 12000);
 await A.keyboard.up('KeyE');
-await sleep(400);
+const toastsAtCompletion = await toasts(A);
+await sleep(3500); // let any villager carrying a block for a voxel the beam already built return it
 const res1 = await hud(B);
 check('holding E channels the build-beam until the blueprint completes', done);
 check('construction proceeds bottom-to-top', orderOk);
-check('stockpile decreases by the blueprint cost (5 Wood, 8 Stone)', res0.wood - res1.wood === 5 && res0.stone - res1.stone === 8, `${JSON.stringify(res0)} -> ${JSON.stringify(res1)}`);
+check('stockpile decreases by the blueprint cost (5 Wood, 8 Stone)', resBeforePlace.wood - res1.wood === 5 && resBeforePlace.stone - res1.stone === 8, `${JSON.stringify(resBeforePlace)} -> ${JSON.stringify(res1)}`);
+void res0;
 check('scaffolding cleared on completion in both tabs', (await hg(A, () => window.hearthguard.scaffoldCount())) === 0 && (await hg(B, () => window.hearthguard.scaffoldCount())) === 0);
-check('completion toast shown', (await toasts(A)).some((t) => t.includes('complete')));
+check('completion toast shown', toastsAtCompletion.some((t) => t.includes('complete')));
 await hg(B, () => window.hearthguard.setCamera(Math.PI * 0.25, 0.5, 11));
 await sleep(300);
 await B.screenshot({ path: `${OUT}/4-B-hut-complete.png` });
@@ -233,10 +237,11 @@ const badPath = `${OUT}/bad.json`;
 await B.setInputFiles('#import-file', badPath);
 await waitFor(async () => (await toasts(B)).some((t) => t.startsWith('Import failed')), 5000);
 check('Import rejects an invalid blueprint with a message', (await toasts(B)).some((t) => t.startsWith('Import failed')), (await toasts(B)).find((t) => t.startsWith('Import failed')));
+const idsBefore = new Set((await bps(A)).map((b) => b.id));
 const [BX, BY, BZ] = await posOf(B);
 const site3 = await findFlat(B, BX, BY, BZ, 6, 4, 4);
 await hg(B, ([x, y, z]) => window.hearthguard.build.placeAt(x, y, z), [site3[0] + 1 + 2, site3[1], site3[2] + 1 + 1]);
-check('imported blueprint placed from B appears in A', await waitFor(async () => (await bps(A)).length === 3));
+check('imported blueprint placed from B appears in A', await waitFor(async () => (await bps(A)).some((b) => !idsBefore.has(b.id) && b.name === 'Test Hut')));
 await B.keyboard.press('KeyB');
 
 // ---- 7. Cottage preset; Commander walks through scaffolding; beam until resources run out ----
@@ -309,21 +314,32 @@ const aNow = (await st(A)).pos;
 const bView = (await st(B)).remotes.find((r) => r.name === 'Aldric');
 check('Commander walked through the scaffolding ring into the footprint without getting stuck', reached && inScaffold, `reached centre ${reached}, passed through scaffold cell ${inScaffold}`);
 check('server accepted the move (B sees A inside the footprint)', bView && Math.hypot(bView.x - aNow.x, bView.z - aNow.z) < 0.3 && Math.hypot(bView.x - center[0], bView.z - center[1]) < 2, bView && `B sees ${bView.x.toFixed(1)},${bView.z.toFixed(1)}; centre ${center}`);
-// Walk back out of the footprint (toward -X, through the doorless side is fine: cells are unbuilt) so the beam can build every cell.
-await hg(A, () => window.hearthguard.setCamera(Math.PI / 2, 0.4));
-for (let i = 0; i < 8; i++) { await A.keyboard.down('KeyW'); if (i % 3 === 2) await A.keyboard.press('Space'); await sleep(150); }
+// Walk back out of the footprint (toward -X) so nobody stands in the way of the next layer.
+for (let i = 0; i < 40; i++) {
+  const q = (await st(A)).pos;
+  if (q.x < corigin[0] - 1.6) break;
+  await hg(A, ([dx, dz]) => window.hearthguard.setCamera(Math.atan2(-dx, -dz), 0.4), [corigin[0] - 3 - q.x, corigin[2] + 3 - q.z]);
+  await A.keyboard.down('KeyW');
+  if (i % 4 === 3) await A.keyboard.press('Space');
+  await sleep(120);
+}
 await A.keyboard.up('KeyW'); await sleep(300);
 await hg(A, () => window.hearthguard.setCamera(Math.PI * 1.5 + 0.5, 0.55, 12));
 await hg(A, (id) => window.hearthguard.beam(id), cottage.id);
 // Beam until a resource runs dry (normal case) or, if the stockpile happened to cover it, until the cottage completes.
-const ran = await waitFor(async () => { const h = await hud(B); return (h.stone === 0 && h.wood === 0) || !(await bps(B)).some((b) => b.name === 'Timber Cottage'); }, 30000);
-await sleep(1500);
+// Villagers (Phase 3) compete for the same stockpile, so "runs out" means either resource hits zero.
+let noticeSeen = '';
+const ran = await waitFor(async () => { noticeSeen ||= (await toasts(A)).find((t) => t.includes('needs more') || t.includes('Out of')) ?? ''; const h = await hud(B); return h.stone === 0 || h.wood === 0 || !(await bps(B)).some((b) => b.name === 'Timber Cottage'); }, 30000);
+for (let i = 0; i < 16 && !noticeSeen; i++) { await sleep(250); noticeSeen = (await toasts(A)).find((t) => t.includes('needs more') || t.includes('Out of')) ?? ''; }
+await sleep(500);
 const resEnd = await hud(B);
 const cottageAfter = (await bps(B)).find((b) => b.name === 'Timber Cottage');
 check('beam spends the stockpile on the cottage', ran, JSON.stringify(resEnd));
 if (cottageAfter) {
-  check('cottage remains a partially built blueprint once resources run out', cottageAfter.remaining > 0 && cottageAfter.remaining < cottageAfter.voxels, `${cottageAfter.voxels - cottageAfter.remaining}/${cottageAfter.voxels} built`);
-  check('INSUFFICIENT_RESOURCES notice shown to the builder', (await toasts(A)).some((t) => t.includes('needs more')), (await toasts(A)).find((t) => t.includes('needs more')));
+  // Villagers share the stockpile, so the cottage may get no voxels at all if they spent the stone first;
+  // then the paused notice is the observable outcome.
+  check('cottage stays an unfinished blueprint once resources run out', cottageAfter.remaining > 0 && (cottageAfter.remaining < cottageAfter.voxels || !!noticeSeen), `${cottageAfter.voxels - cottageAfter.remaining}/${cottageAfter.voxels} built`);
+  check('INSUFFICIENT_RESOURCES notice shown to the builder', noticeSeen, noticeSeen);
 } else {
   check('cottage completed (stockpile was large enough) and its scaffolding cleared', (await hg(B, () => window.hearthguard.scaffoldCount())) === 0, JSON.stringify(resEnd));
 }

@@ -1,6 +1,6 @@
 import {
-  BinOp, decodeChunkPacket, decodeChunkUnload, decodeEntities, encodePose,
-  type ClientMessage, type EntityState, type ServerMessage,
+  BinOp, decodeChunkPacket, decodeChunkUnload, decodeEntities, decodeVillagers, encodePose,
+  type ClientMessage, type EntityState, type ServerMessage, type VillagerTransform,
 } from '@hearthguard/shared';
 
 export interface NetHandlers {
@@ -8,6 +8,7 @@ export interface NetHandlers {
   onChunk(cx: number, cy: number, cz: number, data: Uint8Array): void;
   onChunkUnload(cx: number, cy: number, cz: number): void;
   onEntities(tick: number, entities: EntityState[]): void;
+  onVillagers(tick: number, villagers: VillagerTransform[]): void;
   onClose(reason: string): void;
 }
 
@@ -47,6 +48,11 @@ export class Connection {
       case BinOp.ChunkUnload: {
         const [cx, cy, cz] = decodeChunkUnload(data);
         this.h.onChunkUnload(cx, cy, cz);
+        break;
+      }
+      case BinOp.Villagers: {
+        const v = decodeVillagers(data);
+        this.h.onVillagers(v.tick, v.villagers);
         break;
       }
       case BinOp.Entities: {

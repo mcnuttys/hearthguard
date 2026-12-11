@@ -3,10 +3,11 @@ import {
   CHUNKS_PER_TICK, CommanderState, MAX_PLAYERS_PER_ROOM, PLACEABLE, PLAYER_EYE, REACH, SPRINT_SPEED, STREAM_RADIUS,
   TERMINAL_VELOCITY, TICK_MS, TICK_RATE, UNLOAD_MARGIN, BinOp, chunkKey, chunksAround, commanderHitsSolid, commanderOverlapsCell,
   decodePose, encodeChunkUnload, encodeEntities, hashString, isDiggable, isReplaceable, parseChunkKey, toArrayBuffer, toChunk,
-  BEAM_RANGE, BEAM_RATE, BLOCK_COST, BLUEPRINT_PLACE_RANGE, DIG_REWARD, STARTING_STOCKPILE,
+  BEAM_RANGE, BEAM_RATE, encodeVillagers, isRecipeId, BLOCK_COST, BLUEPRINT_PLACE_RANGE, DIG_REWARD, STARTING_STOCKPILE,
   type ClientMessage, type EntityState, type NoticeCode, type PlayerInfo, type ResourceType, type ServerMessage, type Stockpile,
 } from '@hearthguard/shared';
 import { BlueprintManager, toWire, type ActiveBlueprint } from './blueprints';
+import { Town } from './town';
 import { ServerWorld } from './world';
 
 const BLUEPRINT_MAX_HALF = 12;
@@ -39,6 +40,7 @@ interface Player {
 export class Room {
   readonly world: ServerWorld;
   readonly blueprints: BlueprintManager;
+  readonly town: Town;
   private readonly stockpile: Stockpile = { ...STARTING_STOCKPILE };
   private readonly players = new Map<number, Player>();
   private nextId = 1;
@@ -51,6 +53,27 @@ export class Room {
     this.world = new ServerWorld(hashString(`hearthguard:${id}`));
     this.spawn = this.world.findSpawn();
     this.blueprints = new BlueprintManager(this.world);
+    this.town = new Town({
+      world: this.world,
+      blueprints: this.blueprints,
+      stockpile: this.stockpile,
+      broadcast: (m) => this.broadcast(m),
+      broadcastStockpile: () => this.broadcast({ t: 'stockpile', stockpile: { ...this.stockpile } }),
+      setBlock: (x, y, z, b, by) => this.applyBlock(x, y, z, b, by),
+      commanders: () => [...this.players.values()],
+      log: (m) => this.log(`room ${this.id}: ${m}`),
+    });
+    this.town.found(this.spawn);
+  }
+
+  /** Every authoritative block change goes through here: world, clients, nav graph, harvest marks, blueprints. */
+  private applyBlock(x: number, y: number, z: number, b: number, by: number): boolean {
+    if (!this.world.setBlock(x, y, z, b)) return false;
+    this.broadcast({ t: 'block', x, y, z, b, by });
+    this.town.onBlockChanged(x, y, z, b);
+    const bp = this.blueprints.ownerOfCell(x, y, z);
+    if (bp) this.checkComplete(bp);
+    return true;
   }
 
   get size(): number {
@@ -103,6 +126,8 @@ export class Room {
       t: 'welcome', id, room: this.id, seed: this.world.seed, tickRate: TICK_RATE, spawn: [p.x, p.y, p.z],
       players: [...this.players.values()].map(info), color, name,
       stockpile: { ...this.stockpile }, blueprints: this.blueprints.list(),
+      town: this.town.townInfo(), villagers: this.town.villagerInfo(), items: this.town.itemList(),
+      harvestMarks: this.town.markList(), orders: this.town.orderList(),
     });
     this.broadcast({ t: 'playerJoined', player: info(p) }, id);
     this.log(`room ${this.id}: ${name} (#${id}) joined (${this.players.size} online)`);
@@ -157,10 +182,30 @@ export class Room {
         return this.onPlaceBlueprint(p, msg);
       case 'beam':
         return this.setBeam(p, msg.id === null ? null : Number(msg.id));
+      case 'harvest': {
+        const a = msg.min, b = msg.max;
+        if (!Array.isArray(a) || !Array.isArray(b) || ![...a, ...b].every(Number.isInteger)) return;
+        const min: [number, number, number] = [Math.min(a[0]!, b[0]!), Math.min(a[1]!, b[1]!), Math.min(a[2]!, b[2]!)];
+        const max: [number, number, number] = [Math.max(a[0]!, b[0]!), Math.max(a[1]!, b[1]!), Math.max(a[2]!, b[2]!)];
+        if (max.some((v, i) => v - min[i]! > 15)) return this.notice(p, 'TOWN', 'Harvest areas are limited to 16x16x16.');
+        if (Math.hypot(min[0] - p.x, min[2] - p.z) > 48) return;
+        this.town.designate(min, max, !!msg.mark);
+        return;
+      }
+      case 'craft': {
+        if (!isRecipeId(msg.recipe) || !Array.isArray(msg.bench) || !msg.bench.every(Number.isInteger)) return;
+        const err = this.town.queueOrder(msg.recipe, msg.bench as [number, number, number]);
+        if (err) this.notice(p, 'TOWN', err);
+        return;
+      }
+      case 'cancelOrder':
+        this.town.cancelOrder(Number(msg.id));
+        return;
       case 'cancelBlueprint': {
         const bp = this.blueprints.get(Number(msg.id));
         if (!bp || !this.withinBeamRange(p, bp)) return;
         this.blueprints.remove(bp.id);
+        this.town.onScaffoldingChanged(bp.scaffolding);
         this.broadcast({ t: 'blueprintCancelled', id: bp.id });
         this.stopBeamsOn(bp.id);
         return;
@@ -192,6 +237,7 @@ export class Room {
       const b = Number(msg.b);
       if (!PLACEABLE.includes(b) || !isReplaceable(current)) return reject();
       for (const other of this.players.values()) if (commanderOverlapsCell(other, x, y, z)) return reject();
+      if (this.town.villagerOverlaps(x, y, z)) return reject();
       cost = BLOCK_COST[b];
       if (cost && this.stockpile[cost] <= 0) {
         this.notice(p, 'INSUFFICIENT_RESOURCES', `Not enough ${cost} to place that block.`, cost, true);
@@ -199,13 +245,10 @@ export class Room {
       }
       next = b;
     }
-    if (!this.world.setBlock(x, y, z, next)) return reject();
     if (reward) this.stockpile[reward]++;
     if (cost) this.stockpile[cost]--;
+    if (!this.applyBlock(x, y, z, next, p.id)) return reject();
     if (reward || cost) this.broadcast({ t: 'stockpile', stockpile: { ...this.stockpile } });
-    this.broadcast({ t: 'block', x, y, z, b: next, by: p.id });
-    const bp = this.blueprints.ownerOfCell(x, y, z);
-    if (bp) this.checkComplete(bp);
   }
 
   private onPlaceBlueprint(p: Player, msg: Extract<ClientMessage, { t: 'placeBlueprint' }>): void {
@@ -219,6 +262,7 @@ export class Room {
     const bp = this.blueprints.place(t, origin, p.id);
     if (typeof bp === 'string') return this.notice(p, 'BLUEPRINT_REJECTED', bp);
     this.log(`room ${this.id}: ${p.name} placed blueprint #${bp.id} "${t.name}" (${t.entries.length} voxels, ${bp.scaffolding.length / 3} scaffolding)`);
+    this.town.onScaffoldingChanged(bp.scaffolding);
     this.broadcast({ t: 'blueprintPlaced', blueprint: toWire(bp) });
     this.checkComplete(bp); // a blueprint drawn over matching blocks may already be finished
   }
@@ -265,21 +309,25 @@ export class Room {
   /** Solidify the lowest unbuilt voxel the town can afford. Returns false if nothing could be built. */
   private buildNext(p: Player, bp: ActiveBlueprint): boolean {
     const lacking = new Set<ResourceType>();
+    let occupiedLayer = Infinity; // a layer with a Commander/villager standing in it must finish before going higher
     for (const c of bp.cells) {
+      if (c.y > occupiedLayer) break;
       if (this.world.getBlock(c.x, c.y, c.z) === c.block) continue;
-      let blocked = false;
+      let blocked = this.town.villagerOverlaps(c.x, c.y, c.z);
       for (const other of this.players.values()) if (commanderOverlapsCell(other, c.x, c.y, c.z)) blocked = true;
-      if (blocked) continue;
+      if (blocked) { occupiedLayer = c.y; continue; }
       const cost = BLOCK_COST[c.block];
       if (cost && this.stockpile[cost] <= 0) { lacking.add(cost); continue; } // pause this block type only
-      this.world.setBlock(c.x, c.y, c.z, c.block);
       if (cost) this.stockpile[cost]--;
-      this.broadcast({ t: 'block', x: c.x, y: c.y, z: c.z, b: c.block, by: p.id });
+      this.applyBlock(c.x, c.y, c.z, c.block, p.id);
       if (cost) this.broadcast({ t: 'stockpile', stockpile: { ...this.stockpile } });
-      this.checkComplete(bp);
+      // Still tell the builder when a block type is paused, even though other types keep going.
+      if (lacking.size > 0) this.notice(p, 'INSUFFICIENT_RESOURCES', `Out of ${[...lacking].join(' and ')}: those blocks are paused.`, [...lacking][0], true);
       return true;
     }
-    if (lacking.size > 0) {
+    if (occupiedLayer !== Infinity && lacking.size === 0) {
+      this.notice(p, 'BEAM_OUT_OF_RANGE', 'Someone is standing in the way of the next layer.', undefined, true);
+    } else if (lacking.size > 0) {
       const r = [...lacking].join(' and ');
       this.notice(p, 'INSUFFICIENT_RESOURCES', `Construction paused: the town needs more ${r}.`, [...lacking][0], true);
     }
@@ -289,6 +337,7 @@ export class Room {
   private checkComplete(bp: ActiveBlueprint): void {
     if (!this.blueprints.get(bp.id) || this.blueprints.remaining(bp) > 0) return;
     this.blueprints.remove(bp.id);
+    this.town.onScaffoldingChanged(bp.scaffolding);
     this.broadcast({ t: 'blueprintCompleted', id: bp.id });
     this.log(`room ${this.id}: blueprint #${bp.id} "${bp.template.name}" completed`);
     this.stopBeamsOn(bp.id);
@@ -308,9 +357,17 @@ export class Room {
     const entities: EntityState[] = [...this.players.values()].map((p) => ({ id: p.id, x: p.x, y: p.y, z: p.z, yaw: p.yaw, state: p.state }));
     const frame = encodeEntities(this.tick, entities);
     for (const p of this.players.values()) this.updateBeam(p);
+    // Active simulation bubble: the town only ticks while Commanders are present.
+    let villagerFrame: Uint8Array | null = null;
+    if (this.players.size > 0) {
+      this.town.update(1 / TICK_RATE);
+      villagerFrame = encodeVillagers(this.tick, this.town.transforms());
+    }
     for (const p of this.players.values()) {
       this.streamChunks(p);
-      if (p.ws.readyState === p.ws.OPEN) p.ws.send(frame);
+      if (p.ws.readyState !== p.ws.OPEN) continue;
+      p.ws.send(frame);
+      if (villagerFrame) p.ws.send(villagerFrame);
     }
   }
 

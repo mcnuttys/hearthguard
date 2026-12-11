@@ -4,7 +4,7 @@ import { animateCommander, createCommanderMesh, type CommanderMesh } from './com
 
 const INTERP_DELAY_MS = 110; // ~2 server ticks of buffering
 
-interface Snapshot { t: number; x: number; y: number; z: number; yaw: number; state: number }
+interface Snapshot { tick: number; x: number; y: number; z: number; yaw: number; state: number }
 
 interface Remote {
   info: PlayerInfo;
@@ -53,34 +53,33 @@ export class RemoteCommanders {
   }
 
   ingest(tick: number, entities: EntityState[]): void {
-    const now = performance.now();
-    const serverT = tick * TICK_MS;
-    const offset = now - serverT;
-    // Track the minimum offset, drifting upward slowly so clock skew or a lag spike can't pin it forever.
+    // Track the minimum arrival offset, drifting upward slowly so clock skew or a lag spike can't pin it forever.
+    // Snapshots keep their tick and are timed at render, so an offset correction never reorders the buffer.
+    const offset = performance.now() - tick * TICK_MS;
     this.clockOffset = offset < this.clockOffset ? offset : this.clockOffset + 0.02;
-    const t = serverT + this.clockOffset;
     for (const e of entities) {
       const r = this.remotes.get(e.id);
       if (!r) continue;
-      r.snaps.push({ t, x: e.x, y: e.y, z: e.z, yaw: e.yaw, state: e.state });
+      if (r.snaps.length && r.snaps[r.snaps.length - 1]!.tick >= tick) continue;
+      r.snaps.push({ tick, x: e.x, y: e.y, z: e.z, yaw: e.yaw, state: e.state });
       if (r.snaps.length > 40) r.snaps.shift();
     }
   }
 
   update(dt: number): void {
-    const renderT = performance.now() - INTERP_DELAY_MS;
+    const renderT = (performance.now() - INTERP_DELAY_MS - this.clockOffset) / TICK_MS;
     for (const r of this.remotes.values()) {
       const s = r.snaps;
       if (s.length === 0) continue;
       let a = s[0]!, b = s[0]!;
-      if (renderT >= s[s.length - 1]!.t) {
+      if (renderT >= s[s.length - 1]!.tick) {
         a = b = s[s.length - 1]!; // no newer data: hold the latest pose
       } else {
         for (let i = s.length - 1; i > 0; i--) {
-          if (s[i - 1]!.t <= renderT) { a = s[i - 1]!; b = s[i]!; break; }
+          if (s[i - 1]!.tick <= renderT) { a = s[i - 1]!; b = s[i]!; break; }
         }
       }
-      const k = b.t > a.t ? Math.min(1, Math.max(0, (renderT - a.t) / (b.t - a.t))) : 1;
+      const k = b.tick > a.tick ? Math.min(1, Math.max(0, (renderT - a.tick) / (b.tick - a.tick))) : 1;
       const x = a.x + (b.x - a.x) * k, y = a.y + (b.y - a.y) * k, z = a.z + (b.z - a.z) * k;
       const root = r.mesh.root;
       root.visible = true;

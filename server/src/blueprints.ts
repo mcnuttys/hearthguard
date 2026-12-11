@@ -25,6 +25,10 @@ export class BlueprintManager {
     return [...this.active.values()].map(toWire);
   }
 
+  all(): ActiveBlueprint[] {
+    return [...this.active.values()];
+  }
+
   get(id: number): ActiveBlueprint | undefined {
     return this.active.get(id);
   }

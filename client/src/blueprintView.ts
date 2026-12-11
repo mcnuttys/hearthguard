@@ -106,6 +106,10 @@ export class BlueprintView {
     return this.cellOwner.has(k) || this.scaffoldOwner.has(k);
   }
 
+  isScaffold(x: number, y: number, z: number): boolean {
+    return this.scaffoldOwner.has(cellKey(x, y, z));
+  }
+
   isBlueprintCell(x: number, y: number, z: number): boolean {
     return this.cellOwner.has(cellKey(x, y, z));
   }

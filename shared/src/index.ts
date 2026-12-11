@@ -8,3 +8,4 @@ export * from './raycast';
 export * from './protocol';
 export * from './resources';
 export * from './blueprint';
+export * from './villager';

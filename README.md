@@ -3,7 +3,8 @@
 Multiplayer co-op medieval-fantasy voxel colony builder / Action-RTS.
 Three.js client + authoritative Node.js server over raw WebSockets (`ws`).
 
-**Current state: Phase 2 — 3D blueprints, save/load, resource costs & auto-scaffolding** (on top of Phase 1's networked voxel sandbox).
+**Current state: Phase 3 — sparse 3D pathfinding, autonomous villagers & job promotions** (on top of Phase 1's networked
+voxel sandbox and Phase 2's blueprints/scaffolding).
 
 ## Quick start
 
@@ -34,6 +35,15 @@ Left click dig · Right click place · 1–7 or mouse wheel choose block
 - **C** Custom Plan: 1 = Wood plank, 2 = Cobblestone · Left click add voxel (click-drag = box/wall) · Right click (drag) remove · **Enter** confirm & place
 - Build menu (Esc to free the mouse): name field, **Save Design**, **Export JSON**, **Import JSON**, Delete
 
+**Town (Phase 3)**
+- **H** Harvest mode: click a tree trunk to mark the whole tree, or drag a box over rock; right click/drag unmarks.
+  Workers walk over, fell/mine it, and carry logs/stone back to the Stockpile pad (you'll see the piles grow).
+- **F** at a Carpenter's Workbench opens its crafting panel (1–3 to queue): Carpenter's Saw (3 Wood),
+  Footman Sword (2 Wood + 2 Stone, for Phase 4), Refine Planks (2 Wood → 3 Wood). Workbenches can be placed from the hotbar (slot 8).
+- Workers also pick up resources and build any placed blueprint bottom-to-top, climbing the scaffolding for upper storeys.
+- A crafted Carpenter's Saw is picked up by an idle Worker, who becomes a Carpenter (blue tunic, apron, red cap, saw)
+  and then works the crafting queue. New settlers arrive at the Hearth when town wealth outgrows the population.
+
 **Build-beam:** hold **E** (nearest blueprint in range) or hold **Left click** on a blueprint hologram.
 Voxels are solidified bottom-to-top, each costs 1 Wood (planks) or 1 Stone (cobblestone) from the shared town stockpile.
 
@@ -53,6 +63,7 @@ npm start          # (in one terminal) then, in another:
 npm run e2e        # runs both browser suites below
 npm run e2e:phase1 # two headless Chrome tabs: same terrain, movement, jump, dig/place sync
 npm run e2e:phase2 # stockpile, custom design + save/refresh/rotate/place, export/import, scaffolding, build-beam
+npm run e2e:phase3 # villagers synced, harvest + haul, saw -> Carpenter promotion + crafting, villagers build via scaffolding
 ```
 
 `npm run e2e` uses `/usr/bin/google-chrome` by default; set `CHROME=/path/to/chrome` to override,
@@ -65,7 +76,8 @@ Screenshots are written to `e2e-out/` (Phase 2: `e2e-out/phase2/`).
 shared/   constants, block IDs, chunk math, seeded noise + terraced terrain generator,
           voxel physics + raycast, binary/JSON protocol codecs, resources/costs,
           BlueprintTemplate schema + validation + rotation + presets + scaffolding math
-server/   ws server, Room manager (?room=xyz, max 4), 20 Hz tick, chunk streaming, edit validation,
+server/   nav.ts (sparse 3D nav graph + bounded A*), town.ts (Hearth, stockpile, workbenches, items, villager AI),
+          ws server, Room manager (?room=xyz, max 4), 20 Hz tick, chunk streaming, edit validation,
           town stockpile, BlueprintManager (placement, overlap checks, scaffolding), build-beam construction
 client/   Vite + Three.js: chunk meshing (face-culled + AO), lighting, follow camera,
           local Commander movement, remote interpolation, dig/place, HUD

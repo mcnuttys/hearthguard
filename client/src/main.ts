@@ -1,11 +1,13 @@
 import * as THREE from 'three';
 import {
-  BEAM_RANGE, BLOCKS, BLOCK_COST, Block, PLACEABLE, PLAYER_EYE, REACH, TICK_MS, commanderOverlapsCell, isDiggable, isReplaceable,
+  BEAM_RANGE, BLOCKS, BLOCK_COST, Block, HARVEST_YIELD, RECIPES, type CraftOrder, type RecipeId, PLACEABLE, PLAYER_EYE, REACH, TICK_MS, commanderOverlapsCell, isDiggable, isReplaceable,
   isSolid, raycastVoxels, sanitizeRoom, type PlayerInfo, type ServerMessage, type Stockpile, type VoxelHit,
 } from '@hearthguard/shared';
 import { BeamRenderer } from './beam';
 import { BlueprintView } from './blueprintView';
 import { BuildController } from './build';
+import { TownView } from './townView';
+import { VillagerRenderer } from './villagers';
 import { animateCommander, createCommanderMesh, type CommanderMesh } from './commander';
 import { Connection } from './net';
 import { FollowCamera, LocalCommander, commanderChunkReady, type InputState } from './player';
@@ -60,6 +62,11 @@ const blueprints = new BlueprintView(world);
 scene.add(blueprints.group);
 const beams = new BeamRenderer();
 scene.add(beams.group);
+const villagers = new VillagerRenderer();
+scene.add(villagers.group);
+const townView = new TownView();
+scene.add(townView.group);
+let orders: CraftOrder[] = [];
 /** Which blueprint each Commander (by player id) is channelling its build-beam on. */
 const beamTargets = new Map<number, number>();
 
@@ -90,7 +97,7 @@ const renderPlayers = () => {
   const all = [...(selfInfo ? [{ ...selfInfo, name: `${selfInfo.name} (you)` }] : []), ...remotes.list()];
   playersEl.innerHTML = `<div class="dim">Commanders ${all.length}/4</div>` + all
     .map((p) => `<div class="player-row"><span class="dot" style="background:#${p.color.toString(16).padStart(6, '0')}"></span>${escapeHtml(p.name)}</div>`)
-    .join('');
+    .join('') + `<div id="hud-villagers"><div class="dim">Villagers ${villagers.count}</div><div>${villagers.summary()}</div></div>`;
 };
 const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 $('copy-link').onclick = () => {
@@ -130,6 +137,7 @@ function toast(msg: string, kind: 'info' | 'warn' = 'info'): void {
 const stockpile: Stockpile = { wood: 0, stone: 0 };
 const renderStockpile = (s: Stockpile) => {
   Object.assign(stockpile, s);
+  townView.setStockpile(s);
   $('res-wood').textContent = String(s.wood);
   $('res-stone').textContent = String(s.stone);
 };
@@ -151,8 +159,14 @@ const net = new Connection(room, params.get('name'), {
         scene.add(meMesh.root);
         for (const p of msg.players) remotes.add(p);
         renderPlayers();
+        for (const v of msg.villagers) villagers.add(v);
+        townView.setTown(msg.town);
         renderStockpile(msg.stockpile);
         for (const bp of msg.blueprints) blueprints.add(bp);
+        townView.setItems(msg.items, []);
+        townView.setMarks(msg.harvestMarks, []);
+        orders = msg.orders;
+        renderPlayers();
         setStatus(`Connected as ${msg.name} · loading terrain…`);
         break;
       case 'playerJoined':
@@ -190,6 +204,29 @@ const net = new Connection(room, params.get('name'), {
         else beamTargets.set(msg.by, msg.id);
         if (msg.by === selfId && msg.id === null) localBeam = null;
         break;
+      case 'villagerSpawned':
+        villagers.add(msg.villager);
+        toast(`A new settler, ${msg.villager.name}, has arrived at the Hearth.`);
+        renderPlayers();
+        break;
+      case 'villagerPromoted':
+        villagers.promote(msg.id, msg.job);
+        toast(`${msg.name} picked up a Carpenter's Saw and is now a Carpenter!`);
+        renderPlayers();
+        break;
+      case 'items':
+        townView.setItems(msg.added, msg.removed);
+        break;
+      case 'harvestMarks':
+        townView.setMarks(msg.added, msg.removed);
+        break;
+      case 'orders':
+        orders = msg.orders;
+        renderCraftPanel();
+        break;
+      case 'town':
+        townView.setTown(msg.town);
+        break;
       case 'notice':
         toast(msg.message, 'warn');
         if (msg.resource) flashResource(msg.resource);
@@ -206,6 +243,7 @@ const net = new Connection(room, params.get('name'), {
   onChunk: (cx, cy, cz, data) => world.addChunk(cx, cy, cz, data),
   onChunkUnload: (cx, cy, cz) => world.removeChunk(cx, cy, cz),
   onEntities: (tick, entities) => remotes.ingest(tick, entities),
+  onVillagers: (tick, list) => villagers.ingest(tick, list),
   onClose: (reason) => {
     overlayDismissed = false;
     setStatus(`${reason}. Refresh to reconnect.`);
@@ -217,10 +255,48 @@ const net = new Connection(room, params.get('name'), {
 const build = new BuildController(scene, blueprints, (m) => net.send(m), toast, () => selfInfo?.name ?? 'Commander');
 build.onSaveTarget = () => (bpTarget !== null ? blueprints.get(bpTarget)?.template ?? null : null);
 const modeLabel = $('mode-label');
+let harvestMode = false;
 const renderMode = () => {
-  modeLabel.textContent = !build.active ? 'Explore · B to build' : build.custom ? 'Build · Custom Plan' : 'Build · Blueprints';
-  hotbar.style.display = build.active ? 'none' : 'flex';
+  modeLabel.textContent = harvestMode ? 'Harvest · click a tree, drag over rock (RMB unmarks)'
+    : !build.active ? 'Explore · B build · H harvest' : build.custom ? 'Build · Custom Plan' : 'Build · Blueprints';
+  hotbar.style.display = build.active || harvestMode ? 'none' : 'flex';
 };
+
+// ---------- harvest designation (H) ----------
+let harvestDrag: { start: THREE.Vector3; mark: boolean } | null = null;
+const harvestBox = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1)), new THREE.LineBasicMaterial({ color: 0xffb060 }));
+harvestBox.visible = false;
+scene.add(harvestBox);
+function sendHarvest(a: THREE.Vector3, b: THREE.Vector3, mark: boolean): void {
+  net.send({ t: 'harvest', min: [Math.min(a.x, b.x), Math.min(a.y, b.y), Math.min(a.z, b.z)], max: [Math.max(a.x, b.x), Math.max(a.y, b.y), Math.max(a.z, b.z)], mark });
+}
+
+// ---------- workbench crafting panel (F) ----------
+let openBench: [number, number, number] | null = null;
+const craftPanel = $('craft-panel');
+const RECIPE_IDS = Object.keys(RECIPES) as RecipeId[];
+function queueRecipe(r: RecipeId): void {
+  if (openBench) net.send({ t: 'craft', recipe: r, bench: openBench });
+}
+function renderCraftPanel(): void {
+  craftPanel.classList.toggle('hidden', !openBench);
+  if (!openBench) return;
+  $('craft-recipes').innerHTML = RECIPE_IDS.map((id, i) => {
+    const r = RECIPES[id];
+    const cost = [r.cost.wood ? `${r.cost.wood} Wood` : '', r.cost.stone ? `${r.cost.stone} Stone` : ''].filter(Boolean).join(' + ');
+    return `<div class="recipe"><span><span class="dim">${i + 1}</span> ${escapeHtml(r.name)}<br><span class="cost">${cost}</span></span><button data-recipe="${id}">Queue</button></div>`;
+  }).join('');
+  const key = openBench.join(',');
+  const mine = orders.filter((o) => o.bench.join(',') === key);
+  $('craft-queue').innerHTML = mine.length === 0 ? '<div class="dim">No orders.</div>' : mine.map((o) =>
+    `<div class="order ${o.status}"><span>${escapeHtml(RECIPES[o.recipe].name)}</span><span>${o.status === 'crafting' ? 'crafting…' : `<button data-cancel="${o.id}">✕</button>`}</span></div>`).join('');
+}
+craftPanel.addEventListener('click', (e) => {
+  const el = e.target as HTMLElement;
+  if (el.dataset.recipe) queueRecipe(el.dataset.recipe as RecipeId);
+  if (el.dataset.cancel) net.send({ t: 'cancelOrder', id: Number(el.dataset.cancel) });
+});
+const hintEl = $('hint');
 renderMode();
 
 /** Blueprint this client is channelling its build-beam on (sent to the server on change). */
@@ -246,13 +322,24 @@ addEventListener('keydown', (e) => {
   keys.add(e.code);
   if (e.code.startsWith('Digit')) {
     const n = Number(e.code.slice(5));
-    if (build.custom) { if (n === 1) build.setMaterial('WOOD_PLANK'); if (n === 2) build.setMaterial('COBBLE_STONE'); }
+    if (openBench) { if (n >= 1 && n <= RECIPE_IDS.length) queueRecipe(RECIPE_IDS[n - 1]!); }
+    else if (build.custom) { if (n === 1) build.setMaterial('WOOD_PLANK'); if (n === 2) build.setMaterial('COBBLE_STONE'); }
     else if (build.active) { if (n >= 1) build.select(n - 1); }
     else if (n >= 1 && n <= PLACEABLE.length) selectSlot(n - 1);
   }
   if (e.repeat) return;
   switch (e.code) {
-    case 'KeyB': build.toggle(); renderMode(); break;
+    case 'KeyB': harvestMode = false; build.toggle(); renderMode(); break;
+    case 'KeyH':
+      harvestMode = !harvestMode;
+      if (harvestMode && build.active) build.toggle();
+      renderMode();
+      break;
+    case 'KeyF':
+      if (openBench) openBench = null;
+      else if (target && world.getBlock(target.x, target.y, target.z) === Block.WORKBENCH) openBench = [target.x, target.y, target.z];
+      renderCraftPanel();
+      break;
     case 'KeyC': if (build.active) { build.setCustom(!build.custom); renderMode(); } break;
     case 'KeyR': if (build.active && !build.custom) build.rotate(); break;
     case 'Enter': if (build.custom) build.confirmPlan(); break;
@@ -280,6 +367,10 @@ addEventListener('wheel', (e) => { if (!build.active) selectSlot(selected + Math
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 canvas.addEventListener('mousedown', (e) => {
   if (!locked()) return;
+  if (harvestMode) {
+    if (harvestTarget) harvestDrag = { start: harvestTarget.clone(), mark: e.button === 0 };
+    return;
+  }
   if (build.custom) {
     if (e.button === 0 && planAddCell) build.beginDrag(planAddCell, 'add');
     if (e.button === 2 && planRemoveCell) build.beginDrag(planRemoveCell, 'remove');
@@ -292,6 +383,11 @@ canvas.addEventListener('mousedown', (e) => {
   } else if (e.button === 2 && !build.active) placeTarget();
 });
 addEventListener('mouseup', (e) => {
+  if (harvestDrag) {
+    sendHarvest(harvestDrag.start, harvestTarget ?? harvestDrag.start, harvestDrag.mark);
+    harvestDrag = null;
+    harvestBox.visible = false;
+  }
   if (build.dragging) build.endDrag(e.button === 2 ? planRemoveCell : planAddCell);
   if (e.button === 0 && !keys.has('KeyE')) setLocalBeam(null);
 });
@@ -308,6 +404,7 @@ let target: VoxelHit | null = null;
 /** Blueprint whose unbuilt hologram is under the crosshair. */
 let bpTarget: number | null = null;
 let planAddCell: THREE.Vector3 | null = null;
+let harvestTarget: THREE.Vector3 | null = null;
 let planRemoveCell: THREE.Vector3 | null = null;
 const BP_MARK = 254;
 const PLAN_MARK = 253;
@@ -346,7 +443,27 @@ function updateTarget(): void {
     ? new THREE.Vector3(mhit.x + mhit.nx, mhit.y + mhit.ny, mhit.z + mhit.nz) : null;
   build.updatePreview(previewCell, me.pos);
 
-  const showCell = build.custom ? planAddCell : build.active ? null : target ? new THREE.Vector3(target.x, target.y, target.z) : null;
+  // Harvest mode aims at any block within a longer range.
+  harvestTarget = null;
+  if (harvestMode) {
+    const h = raycastVoxels(world.getBlock, o.x, o.y, o.z, dir.x, dir.y, dir.z, o.distanceTo(eye()) + 40, (id) => id !== Block.AIR && id !== Block.WATER);
+    if (h) harvestTarget = new THREE.Vector3(h.x, h.y, h.z);
+    if (harvestDrag && harvestTarget) {
+      const min = harvestDrag.start.clone().min(harvestTarget), max = harvestDrag.start.clone().max(harvestTarget).addScalar(1);
+      harvestBox.visible = true;
+      harvestBox.position.copy(min).add(max).multiplyScalar(0.5);
+      harvestBox.scale.copy(max).sub(min).addScalar(0.04);
+      (harvestBox.material as THREE.LineBasicMaterial).color.setHex(harvestDrag.mark ? 0xffb060 : 0xff6a6a);
+    }
+  }
+  const benchTarget = !harvestMode && !build.active && target && world.getBlock(target.x, target.y, target.z) === Block.WORKBENCH;
+  const harvestable = harvestTarget && HARVEST_YIELD[world.getBlock(harvestTarget.x, harvestTarget.y, harvestTarget.z)] !== undefined;
+  const hint = openBench ? '' : benchTarget ? 'F: use workbench' : harvestMode ? (harvestable ? 'Click to mark for harvest' : 'Aim at a tree or rock') : '';
+  hintEl.textContent = hint;
+  hintEl.classList.toggle('hidden', !hint);
+  if (openBench && Math.hypot(openBench[0] + 0.5 - me.pos.x, openBench[2] + 0.5 - me.pos.z) > 10) { openBench = null; renderCraftPanel(); }
+
+  const showCell = harvestMode ? harvestTarget : build.custom ? planAddCell : build.active ? null : target ? new THREE.Vector3(target.x, target.y, target.z) : null;
   highlight.visible = !!showCell;
   if (showCell) highlight.position.set(showCell.x + 0.5, showCell.y + 0.5, showCell.z + 0.5);
 }
@@ -378,7 +495,9 @@ let poseTimer = 0;
 let fpsFrames = 0, fpsTime = 0, fps = 0;
 const coordsEl = $('coords');
 
+let lastFrameTime = 0;
 function frame(now: number): void {
+  lastFrameTime = now;
   const dt = Math.min(0.05, (now - last) / 1000);
   last = now;
 
@@ -402,6 +521,8 @@ function frame(now: number): void {
 
   followCam.update(dt, me.pos, world.getBlock);
   remotes.update(dt);
+  villagers.update(dt, camera, now);
+  townView.update(now);
   world.update(6, me.pos);
   blueprints.update();
   build.update();
@@ -442,6 +563,7 @@ addEventListener('resize', () => {
 Object.assign(window, {
   hearthguard: {
     state: () => ({
+      frameTime: lastFrameTime,
       selfId, room, spawned, pos: { x: me.pos.x, y: me.pos.y, z: me.pos.z }, onGround: me.onGround,
       chunks: world.chunkCount, pendingMeshes: world.pendingMeshes, fps, bytesIn: net.bytesIn, remotes: remotes.positions(),
     }),
@@ -458,6 +580,7 @@ Object.assign(window, {
     /** Scaffolding cells that are solid in the world (must always be 0: scaffolding is a non-solid overlay). */
     solidScaffoldCells: () => blueprints.scaffoldCells().filter(([x, y, z]) => isSolid(world.getBlock(x, y, z))).length,
     isScaffoldOrBlueprint: (x: number, y: number, z: number) => blueprints.isOccupied(x, y, z),
+    isScaffold: (x: number, y: number, z: number) => blueprints.isScaffold(x, y, z),
     build: {
       state: () => ({ active: build.active, custom: build.custom, rotation: build.rotation, selected: build.selected,
         entries: build.entries().map((e) => ({ tab: e.tab, name: e.template.name, dims: e.template.dimensions })),
@@ -469,6 +592,15 @@ Object.assign(window, {
       setName: (n: string) => { ($('bp-name') as HTMLInputElement).value = n; },
     },
     beam: (id: number | null) => setLocalBeam(id),
+    villagers: () => villagers.list(),
+    items: () => townView.itemList(),
+    marks: () => townView.marks.size,
+    town: () => townView.town,
+    orders: () => orders,
+    harvest: (a: number[], b: number[], mark = true) => sendHarvest(new THREE.Vector3(a[0], a[1], a[2]), new THREE.Vector3(b[0], b[1], b[2]), mark),
+    openBench: (x: number, y: number, z: number) => { openBench = [x, y, z]; renderCraftPanel(); },
+    craft: (r: RecipeId) => queueRecipe(r),
+    pressKey: (code: string) => dispatchEvent(new KeyboardEvent('keydown', { code })),
     nearestBlueprint: () => blueprints.nearest(eye(), BEAM_RANGE),
   },
 });

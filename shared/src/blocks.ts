@@ -12,6 +12,9 @@ export const Block = {
   BEDROCK: 9,
   COBBLE: 10,
   SAND: 11,
+  HEARTH: 12,
+  WORKBENCH: 13,
+  STOCKPILE: 14,
 } as const;
 export type BlockId = (typeof Block)[keyof typeof Block];
 
@@ -45,6 +48,9 @@ export const BLOCKS: Record<number, BlockInfo> = {
   [Block.BEDROCK]: info('Bedrock', true, true, 0x3d3a3a),
   [Block.COBBLE]: info('Cobblestone', true, true, 0x9a948c),
   [Block.SAND]: info('Sand', true, true, 0xe6d3a0),
+  [Block.HEARTH]: info('Town Hearth', true, true, 0x5a4a44, 0x6e5e55, 0x5a4a44),
+  [Block.WORKBENCH]: info("Carpenter's Workbench", true, true, 0xc79a5e, 0x7a5230, 0x5e3f24),
+  [Block.STOCKPILE]: info('Stockpile Pad', true, true, 0xb89464, 0x8a6a44, 0x5b3a24),
 };
 
 export const isSolid = (id: number): boolean => BLOCKS[id]?.solid ?? false;
@@ -59,9 +65,11 @@ export const PLACEABLE: readonly number[] = [
   Block.LOG,
   Block.LEAVES,
   Block.GRASS,
+  Block.WORKBENCH,
 ];
 
 /** Blocks that can be dug. */
-export const isDiggable = (id: number): boolean => id !== Block.AIR && id !== Block.WATER && id !== Block.BEDROCK;
+export const isDiggable = (id: number): boolean =>
+  id !== Block.AIR && id !== Block.WATER && id !== Block.BEDROCK && id !== Block.HEARTH && id !== Block.STOCKPILE;
 /** Blocks that a placement may replace. */
 export const isReplaceable = (id: number): boolean => id === Block.AIR || id === Block.WATER;

@@ -1,6 +1,7 @@
 import type { BlueprintInstance, BlueprintTemplate } from './blueprint';
 import { CHUNK_VOLUME } from './constants';
 import type { ResourceType, Stockpile } from './resources';
+import type { CraftOrder, JobId, RecipeId, TownInfo, VillagerInfo, WorldItem } from './villager';
 
 /**
  * Hybrid protocol.
@@ -14,11 +15,37 @@ export const enum BinOp {
   Entities = 2,
   /** S->C: [u8 op][3 pad][i32 cx][i32 cy][i32 cz] */
   ChunkUnload = 3,
+  /** S->C (MSG_VILLAGER_TICK): [u8 op][3 pad][u32 tick][f32 * 8 * n : id,x,y,z,yaw,job,state,carried] */
+  Villagers = 4,
   /** C->S: [u8 op][3 pad][f32 x,y,z,yaw,state] */
   Pose = 10,
 }
 
 export const ENTITY_STRIDE = 6;
+export const VILLAGER_STRIDE = 8;
+
+export interface VillagerTransform {
+  id: number; x: number; y: number; z: number; yaw: number; job: number; state: number; carried: number;
+}
+
+export function encodeVillagers(tick: number, vs: readonly VillagerTransform[]): Uint8Array {
+  const buf = new ArrayBuffer(8 + vs.length * VILLAGER_STRIDE * 4);
+  const dv = new DataView(buf);
+  dv.setUint8(0, BinOp.Villagers);
+  dv.setUint32(4, tick >>> 0, true);
+  const f = new Float32Array(buf, 8);
+  vs.forEach((v, i) => f.set([v.id, v.x, v.y, v.z, v.yaw, v.job, v.state, v.carried], i * VILLAGER_STRIDE));
+  return new Uint8Array(buf);
+}
+
+export function decodeVillagers(buf: ArrayBuffer): { tick: number; villagers: VillagerTransform[] } {
+  const dv = new DataView(buf);
+  const f = new Float32Array(buf, 8, (buf.byteLength - 8) / 4);
+  const villagers: VillagerTransform[] = [];
+  for (let i = 0; i + VILLAGER_STRIDE <= f.length; i += VILLAGER_STRIDE)
+    villagers.push({ id: f[i]!, x: f[i + 1]!, y: f[i + 2]!, z: f[i + 3]!, yaw: f[i + 4]!, job: f[i + 5]!, state: f[i + 6]!, carried: f[i + 7]! });
+  return { tick: dv.getUint32(4, true), villagers };
+}
 
 // ---------- RLE chunk codec ----------
 
@@ -148,7 +175,15 @@ export type ServerMessage =
   | {
       t: 'welcome'; id: number; room: string; seed: number; tickRate: number; spawn: [number, number, number];
       players: PlayerInfo[]; color: number; name: string; stockpile: Stockpile; blueprints: BlueprintInstance[];
+      town: TownInfo; villagers: VillagerInfo[]; items: WorldItem[]; harvestMarks: number[]; orders: CraftOrder[];
     }
+  | { t: 'villagerSpawned'; villager: VillagerInfo }
+  | { t: 'villagerPromoted'; id: number; job: JobId; name: string }
+  | { t: 'items'; added: WorldItem[]; removed: number[] }
+  /** Flattened [x,y,z,...] cells newly marked / unmarked for harvest. */
+  | { t: 'harvestMarks'; added: number[]; removed: number[] }
+  | { t: 'orders'; orders: CraftOrder[] }
+  | { t: 'town'; town: TownInfo }
   | { t: 'stockpile'; stockpile: Stockpile }
   | { t: 'blueprintPlaced'; blueprint: BlueprintInstance }
   | { t: 'blueprintCompleted'; id: number }
@@ -168,9 +203,13 @@ export type ClientMessage =
   /** Either presetId (+ rotation) or a full custom template. */
   | { t: 'placeBlueprint'; presetId?: string; template?: BlueprintTemplate; rotation: number; origin: [number, number, number] }
   | { t: 'beam'; id: number | null }
-  | { t: 'cancelBlueprint'; id: number };
+  | { t: 'cancelBlueprint'; id: number }
+  /** Mark (or unmark) harvestable blocks in a box; a single log marks its whole tree. */
+  | { t: 'harvest'; min: [number, number, number]; max: [number, number, number]; mark: boolean }
+  | { t: 'craft'; recipe: RecipeId; bench: [number, number, number] }
+  | { t: 'cancelOrder'; id: number };
 
-export type NoticeCode = 'INSUFFICIENT_RESOURCES' | 'BLUEPRINT_REJECTED' | 'BEAM_OUT_OF_RANGE';
+export type NoticeCode = 'INSUFFICIENT_RESOURCES' | 'BLUEPRINT_REJECTED' | 'BEAM_OUT_OF_RANGE' | 'TOWN';
 
 /** Room ids: lowercase letters, digits, '-' and '_' (1-32 chars). */
 export function sanitizeRoom(raw: string | null | undefined): string | null {
