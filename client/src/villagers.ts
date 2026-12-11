@@ -36,7 +36,7 @@ const ITEM_COLOR: Record<number, number> = {
   [Item.IRON]: 0x9a7f6a, [Item.MANA_SHARD]: 0x5fe8ff,
 };
 
-type PartName = 'legL' | 'legR' | 'body' | 'belt' | 'apron' | 'armL' | 'armR' | 'handL' | 'handR' | 'head' | 'eyes' | 'blush' | 'hair'
+type PartName = 'legL' | 'legR' | 'bootL' | 'bootR' | 'collar' | 'mouth' | 'buckle' | 'body' | 'belt' | 'apron' | 'armL' | 'armR' | 'handL' | 'handR' | 'head' | 'eyes' | 'blush' | 'hair'
   | 'brim' | 'crown' | 'cap' | 'plume' | 'carry' | 'saw' | 'sword' | 'shield' | 'ears' | 'club' | 'bow' | 'hammer';
 interface PartDef { geo: THREE.BufferGeometry; pivot: [number, number, number]; offset: [number, number, number] }
 
@@ -49,6 +49,11 @@ const ARM_Y = 0.62;
 const PARTS: Record<PartName, PartDef> = {
   legL: { geo: rb(0.17, 0.27, 0.19, 0.05), pivot: [-0.105, 0.27, 0], offset: [0, -0.135, 0] },
   legR: { geo: rb(0.17, 0.27, 0.19, 0.05), pivot: [0.105, 0.27, 0], offset: [0, -0.135, 0] },
+  bootL: { geo: rb(0.19, 0.1, 0.24, 0.035), pivot: [-0.105, 0.27, 0], offset: [0, -0.22, 0.02] },
+  bootR: { geo: rb(0.19, 0.1, 0.24, 0.035), pivot: [0.105, 0.27, 0], offset: [0, -0.22, 0.02] },
+  collar: { geo: rb(0.32, 0.06, 0.3, 0.025), pivot: [0, 0.675, 0], offset: [0, 0, 0] },
+  mouth: { geo: new THREE.BoxGeometry(0.09, 0.025, 0.02), pivot: [0, 0.83, 0.258], offset: [0, 0, 0] },
+  buckle: { geo: rb(0.09, 0.07, 0.03, 0.01), pivot: [0, 0.32, 0.18], offset: [0, 0, 0] },
   body: { geo: rb(0.46, 0.42, 0.34, 0.08), pivot: [0, 0.46, 0], offset: [0, 0, 0] },
   belt: { geo: rb(0.48, 0.07, 0.36, 0.03), pivot: [0, 0.32, 0], offset: [0, 0, 0] },
   apron: { geo: rb(0.36, 0.34, 0.05, 0.02), pivot: [0, 0.43, 0.17], offset: [0, 0, 0] },
@@ -218,12 +223,12 @@ export class VillagerRenderer {
     const armR = carrying ? -2.6 : working || fighting ? chop : walk * 0.8;
     const armL = carrying ? -2.6 : footman ? -0.6 - (fighting ? 0.4 : 0) : -walk * 0.8 - cower;
     const swing: Record<PartName, number> = {
-      legL: walk, legR: -walk, armL, armR, handL: armL, handR: armR,
+      legL: walk, legR: -walk, bootL: walk, bootR: -walk, collar: 0, mouth: 0, buckle: 0, armL, armR, handL: armL, handR: armR,
       body: cower * 0.3, belt: 0, apron: 0, head: 0, eyes: 0, blush: 0, hair: 0, brim: 0, crown: 0, cap: 0, plume: 0, carry: 0,
       saw: armR, sword: armR, club: armR, shield: -0.6 - (fighting ? 0.4 : 0), ears: 0, bow: archer ? -1.3 - (fighting ? 0.3 : 0) : 0, hammer: armR,
     };
     const visible: Record<PartName, boolean> = {
-      legL: true, legR: true, body: true, armL: true, armR: true, handL: true, handR: true, head: true, eyes: true, belt: true,
+      legL: true, legR: true, bootL: true, bootR: true, collar: true, mouth: true, buckle: !goblin, body: true, armL: true, armR: true, handL: true, handR: true, head: true, eyes: true, belt: true,
       blush: !goblin, hair: !goblin && !(footman || crafter) , apron: carpenter || crafter || worker,
       cap: carpenter || footman || crafter, plume: knight, saw: carpenter && !carrying, brim: worker || archer, crown: worker || archer, carry: carrying,
       sword: footman && !carrying, shield: footman && !carrying, ears: goblin, club: goblin || (crafter && !carrying && v.job === Job.MASON),
@@ -232,7 +237,7 @@ export class VillagerRenderer {
     const skin = goblin ? GOBLIN_SKIN : SKIN[v.info.id % SKIN.length]!;
     const tunic = TUNIC[v.job] ?? 0x8b6d3f;
     const colors: Record<PartName, number> = {
-      legL: goblin ? 0x3e3222 : 0x4e3a2a, legR: goblin ? 0x3e3222 : 0x4e3a2a, body: tunic, armL: goblin ? skin : tunic, armR: goblin ? skin : tunic,
+      legL: goblin ? 0x3e3222 : 0x6a5640, legR: goblin ? 0x3e3222 : 0x6a5640, bootL: 0x3a2a1c, bootR: 0x3a2a1c, collar: goblin ? 0x2a2016 : 0xeadbb8, mouth: goblin ? 0x2a120a : 0x7a3a2a, buckle: 0xd8b45a, body: tunic, armL: goblin ? skin : tunic, armR: goblin ? skin : tunic,
       handL: skin, handR: skin, head: skin, eyes: goblin ? 0xffd040 : 0x2a1c14, blush: 0xf08a7a, hair: HAIR[(v.info.id * 7) % HAIR.length]!,
       belt: goblin ? 0x2a2016 : v.job === Job.RUNESMITH ? 0x7ff6ff : footman ? 0xb9c0c9 : 0x5a3a20,
       apron: v.job === Job.RUNESMITH ? 0x2e2238 : worker ? 0xd8c8a0 : 0x6b4226,

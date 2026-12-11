@@ -195,3 +195,9 @@ button:active { transform: translateY(1px); box-shadow: inset 0 1px 0 rgba(255, 
 .badge { box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.5), 0 1px 2px rgba(0, 0, 0, 0.5); }
 #crosshair::before, #crosshair::after { background: rgba(255, 246, 226, 0.9); }
 html, body { background: #e6e2cc; }
+
+/* Miniature (tilt-shift) feel: a soft blur that fades in toward the top and bottom of the view. */
+#tiltshift { position: fixed; inset: 0; pointer-events: none; backdrop-filter: blur(2px);
+  -webkit-mask-image: linear-gradient(#000 0%, transparent 26%, transparent 76%, #000 100%);
+  mask-image: linear-gradient(#000 0%, transparent 26%, transparent 76%, #000 100%); }
+body.tactical #tiltshift { display: none; }

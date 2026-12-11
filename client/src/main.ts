@@ -50,7 +50,7 @@ renderer.toneMappingExposure = 1.0;
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(SKY);
 scene.fog = new THREE.Fog(SKY, 55, 100);
-const camera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, 0.1, 400);
+const camera = new THREE.PerspectiveCamera(44, innerWidth / innerHeight, 0.1, 400);
 
 // Warm late-afternoon sun + sky/ground hemisphere fill.
 const hemi = new THREE.HemisphereLight(0xcfe4ff, 0xa88660, 1.6);

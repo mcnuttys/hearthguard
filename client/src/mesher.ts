@@ -158,6 +158,10 @@ export function buildChunkMesh(padded: Uint8Array, ox = 0, oy = 0, oz = 0): { op
         }
         const pal = PALETTE.get(id)!;
         const wx = ox + x, wy = oy + y, wz = oz + z;
+        if (id === Block.LEAVES) {
+          emitLeaves(padded, lit, x, y, z, wx, wy, wz, voxelTint(id, pal.top, wx, wy, wz));
+          continue;
+        }
         // Mana veins are drawn unlit so they glow in tunnels and at night.
         const solid = BLOCKS[id]?.glow ? glow : lit;
         const jitter = 0.92 + hash2(id * 31, wx * 73 + wy * 19, wz * 37 + wy * 11) * 0.14;
@@ -209,6 +213,60 @@ export function buildChunkMesh(padded: Uint8Array, ox = 0, oy = 0, oz = 0): { op
     }
   }
   return { opaque: lit.toGeometry(), water: water.toGeometry(), glow: glow.toGeometry() };
+}
+
+/**
+ * Leaves are sculpted from 2x2x2 smaller cubes instead of one big block: exposed corners are sometimes nibbled away
+ * and outer lobes puff out a little, so canopies read as lumpy, hand-shaped foliage with a finer voxel grain.
+ * Lower lobes are shaded darker and upper ones sun-kissed, like a painted tree.
+ */
+function emitLeaves(padded: Uint8Array, out: Buffers, x: number, y: number, z: number, wx: number, wy: number, wz: number, rgb: number[]): void {
+  const open = (dx: number, dy: number, dz: number) => {
+    const v = padded[pidx(x + dx, y + dy, z + dz)]!;
+    return v !== UNKNOWN && !isOpaque(v);
+  };
+  const skip = new Set<number>();
+  for (let i = 0; i < 8; i++) {
+    const sx = i & 1, sy = (i >> 1) & 1, sz = (i >> 2) & 1;
+    // Nibble only true outer corners (open on all three sides), never more than two per voxel.
+    if (skip.size < 2 && open(sx ? 1 : -1, 0, 0) && open(0, sy ? 1 : -1, 0) && open(0, 0, sz ? 1 : -1) && hash2(201 + i, wx * 5 + wy, wz * 3 - wy) < 0.4) skip.add(i);
+  }
+  for (let i = 0; i < 8; i++) {
+    if (skip.has(i)) continue;
+    const sx = i & 1, sy = (i >> 1) & 1, sz = (i >> 2) & 1;
+    const h = hash2(211 + i, wx * 7 + wy * 3, wz * 11 + wy);
+    const puff = 0.06 * h;
+    const a: [number, number, number] = [sx * 0.5, sy * 0.5, sz * 0.5];
+    const b: [number, number, number] = [a[0] + 0.5, a[1] + 0.5, a[2] + 0.5];
+    // Push outer faces out slightly so lobes overlap into a lumpy silhouette.
+    if (sx && open(1, 0, 0)) b[0] += puff; if (!sx && open(-1, 0, 0)) a[0] -= puff;
+    if (sy && open(0, 1, 0)) b[1] += puff * 0.6; if (!sy && open(0, -1, 0)) a[1] -= puff * 0.4;
+    if (sz && open(0, 0, 1)) b[2] += puff; if (!sz && open(0, 0, -1)) a[2] -= puff;
+    const k = (sy ? 1.06 : 0.84) * (0.9 + h * 0.2);
+    const col = [rgb[0]! * k, rgb[1]! * k, rgb[2]! * k];
+    for (const f of FACES) {
+      const d = f.n[0] + f.n[1] + f.n[2];
+      const ax = f.n[0] !== 0 ? 0 : f.n[1] !== 0 ? 1 : 2;
+      const sub = [sx, sy, sz][ax]!;
+      const outward = (d > 0 && sub === 1) || (d < 0 && sub === 0);
+      if (outward) {
+        if (!open(f.n[0], f.n[1], f.n[2])) continue;
+      } else {
+        // Internal face: only visible where the neighbouring lobe was nibbled away.
+        const j = i ^ (1 << ax);
+        if (!skip.has(j)) continue;
+      }
+      const base = out.pos.length / 3;
+      const shade = f.kind === 'top' ? 1 : f.kind === 'bottom' ? 0.6 : 0.88;
+      for (const c of f.corners) {
+        out.pos.push(x + (c[0] ? b[0] : a[0]), y + (c[1] ? b[1] : a[1]), z + (c[2] ? b[2] : a[2]));
+        out.nor.push(f.n[0], f.n[1], f.n[2]);
+        out.col.push(col[0]! * shade, col[1]! * shade, col[2]! * shade);
+        out.fx.push(FX_FLAT, 1, 1);
+      }
+      out.idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    }
+  }
 }
 
 /** Purely cosmetic grass tufts, wildflowers and pebbles on open grass (no collision; gone when the cell is built on). */
