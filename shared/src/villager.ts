@@ -2,13 +2,13 @@ import { Block } from './blocks';
 import type { Stockpile } from './resources';
 
 /** Villager jobs (numeric ids are sent in binary frames). */
-export const Job = { WORKER: 0, CARPENTER: 1 } as const;
+export const Job = { WORKER: 0, CARPENTER: 1, FOOTMAN: 2, RAIDER: 3 } as const;
 export type JobId = (typeof Job)[keyof typeof Job];
-export const JOB_NAMES: Record<number, string> = { 0: 'Worker', 1: 'Carpenter' };
+export const JOB_NAMES: Record<number, string> = { 0: 'Worker', 1: 'Carpenter', 2: 'Footman', 3: 'Goblin Raider' };
 
-export const VillagerState = { IDLE: 0, MOVING: 1, HARVESTING: 2, HAULING: 3, BUILDING: 4, CRAFTING: 5 } as const;
+export const VillagerState = { IDLE: 0, MOVING: 1, HARVESTING: 2, HAULING: 3, BUILDING: 4, CRAFTING: 5, SHELTERING: 6, FIGHTING: 7 } as const;
 export type VillagerStateId = (typeof VillagerState)[keyof typeof VillagerState];
-export const VILLAGER_STATE_NAMES = ['Idle', 'Moving', 'Harvesting', 'Hauling', 'Building', 'Crafting'];
+export const VILLAGER_STATE_NAMES = ['Idle', 'Moving', 'Harvesting', 'Hauling', 'Building', 'Crafting', 'Sheltering', 'Fighting'];
 
 /** Physical items: carried by villagers or lying in the world. */
 export const Item = { NONE: 0, LOG: 1, STONE: 2, PLANK: 3, CARPENTER_SAW: 4, FOOTMAN_SWORD: 5 } as const;

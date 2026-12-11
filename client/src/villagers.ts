@@ -4,7 +4,7 @@ import { Item, JOB_NAMES, Job, TICK_MS, VillagerState, type VillagerInfo, type V
 const INTERP_DELAY_MS = 110;
 const CAPACITY = 256;
 
-interface Snap { tick: number; x: number; y: number; z: number; yaw: number; job: number; state: number; carried: number }
+interface Snap { tick: number; x: number; y: number; z: number; yaw: number; job: number; state: number; carried: number; hp: number }
 interface V {
   info: VillagerInfo;
   snaps: Snap[];
@@ -13,18 +13,25 @@ interface V {
   job: number;
   state: number;
   carried: number;
+  hp: number;
   phase: number;
   speed: number;
-  label: THREE.Sprite;
+  label: THREE.Sprite | null;
+  /** Last server tick this unit appeared in (raiders vanish from frames when killed or at dawn). */
+  seen: number;
 }
 
+export interface UnitView { id: number; job: number; state: number; hp: number; pos: THREE.Vector3; name: string }
+
 const SKIN = [0xf1c9a5, 0xe0ac83, 0xc68863, 0x9b6a4b];
-const TUNIC: Record<number, number> = { [Job.WORKER]: 0x8b6d3f, [Job.CARPENTER]: 0x3f6e8c };
+const TUNIC: Record<number, number> = { [Job.WORKER]: 0x8b6d3f, [Job.CARPENTER]: 0x3f6e8c, [Job.FOOTMAN]: 0x6e7884, [Job.RAIDER]: 0x5b4a2e };
+const GOBLIN_SKIN = 0x6fa04a;
 const ITEM_COLOR: Record<number, number> = {
   [Item.LOG]: 0x7a5130, [Item.STONE]: 0x9a948c, [Item.PLANK]: 0xc8955a, [Item.CARPENTER_SAW]: 0xc9ccd6, [Item.FOOTMAN_SWORD]: 0xd8dce6,
 };
 
-type PartName = 'legL' | 'legR' | 'body' | 'apron' | 'armL' | 'armR' | 'head' | 'brim' | 'crown' | 'cap' | 'carry' | 'saw';
+type PartName = 'legL' | 'legR' | 'body' | 'apron' | 'armL' | 'armR' | 'head' | 'brim' | 'crown' | 'cap' | 'carry' | 'saw'
+  | 'sword' | 'shield' | 'trim' | 'ears' | 'club';
 interface PartDef { geo: THREE.BufferGeometry; pivot: [number, number, number]; offset: [number, number, number] }
 
 const PARTS: Record<PartName, PartDef> = {
@@ -40,6 +47,11 @@ const PARTS: Record<PartName, PartDef> = {
   cap: { geo: new THREE.BoxGeometry(0.37, 0.13, 0.37), pivot: [0, 1.36, -0.01], offset: [0, 0, 0] },
   carry: { geo: new THREE.BoxGeometry(0.36, 0.3, 0.36), pivot: [0, 1.7, 0], offset: [0, 0, 0] },
   saw: { geo: new THREE.BoxGeometry(0.03, 0.13, 0.46), pivot: [0.3, 0.93, 0], offset: [0, -0.42, 0.2] },
+  sword: { geo: new THREE.BoxGeometry(0.05, 0.08, 0.72), pivot: [0.3, 0.93, 0], offset: [0, -0.42, 0.3] },
+  shield: { geo: new THREE.BoxGeometry(0.06, 0.48, 0.4), pivot: [-0.3, 0.93, 0], offset: [-0.1, -0.3, 0.08] },
+  trim: { geo: new THREE.BoxGeometry(0.48, 0.07, 0.32), pivot: [0, 0.5, 0], offset: [0, 0, 0] },
+  ears: { geo: new THREE.BoxGeometry(0.62, 0.1, 0.06), pivot: [0, 1.2, -0.02], offset: [0, 0, 0] },
+  club: { geo: new THREE.BoxGeometry(0.1, 0.1, 0.55), pivot: [0.3, 0.93, 0], offset: [0, -0.42, 0.24] },
 };
 
 /** Villagers drawn with one InstancedMesh per body part; job-coloured tunics, hats and props. */
@@ -68,18 +80,38 @@ export class VillagerRenderer {
 
   add(info: VillagerInfo): void {
     if (this.villagers.has(info.id)) return;
-    const label = makeLabel(info.name, info.job);
-    this.group.add(label);
-    this.villagers.set(info.id, { info, snaps: [], pos: new THREE.Vector3(), yaw: 0, job: info.job, state: 0, carried: 0, phase: info.id, speed: 0, label });
+    const label = info.job === Job.RAIDER ? null : makeLabel(info.name, info.job);
+    if (label) this.group.add(label);
+    this.villagers.set(info.id, { info, snaps: [], pos: new THREE.Vector3(), yaw: 0, job: info.job, state: 0, carried: 0, hp: 1, phase: info.id, speed: 0, label, seen: 0 });
+  }
+
+  remove(id: number): void {
+    const v = this.villagers.get(id);
+    if (!v) return;
+    if (v.label) this.group.remove(v.label);
+    this.villagers.delete(id);
   }
 
   promote(id: number, job: number): void {
     const v = this.villagers.get(id);
     if (!v) return;
     v.info.job = job as VillagerInfo['job'];
-    this.group.remove(v.label);
+    if (v.label) this.group.remove(v.label);
     v.label = makeLabel(v.info.name, job);
     this.group.add(v.label);
+  }
+
+  /** Live view of every unit (villagers and raiders) for health bars and the tactical map. */
+  units(): UnitView[] {
+    const out: UnitView[] = [];
+    for (const v of this.villagers.values()) if (v.snaps.length) out.push({ id: v.info.id, job: v.job, state: v.state, hp: v.hp, pos: v.pos, name: v.info.name });
+    return out;
+  }
+
+  get raiderCount(): number {
+    let n = 0;
+    for (const v of this.villagers.values()) if (v.job === Job.RAIDER) n++;
+    return n;
   }
 
   ingest(tick: number, list: VillagerTransform[]): void {
@@ -88,17 +120,21 @@ export class VillagerRenderer {
     const offset = performance.now() - tick * TICK_MS;
     this.clockOffset = offset < this.clockOffset ? offset : this.clockOffset + 0.02;
     for (const s of list) {
-      const v = this.villagers.get(s.id);
+      let v = this.villagers.get(s.id);
+      if (!v && s.job === Job.RAIDER) { this.add({ id: s.id, name: 'Goblin', job: Job.RAIDER }); v = this.villagers.get(s.id); }
       if (!v) continue;
+      v.seen = tick;
       if (v.snaps.length && v.snaps[v.snaps.length - 1]!.tick >= tick) continue;
       v.snaps.push({ tick, ...s });
       if (v.snaps.length > 30) v.snaps.shift();
     }
+    // Raiders are not announced individually: drop any that stopped appearing (killed or fled at dawn).
+    for (const v of [...this.villagers.values()]) if (v.job === Job.RAIDER && v.seen < tick - 4) this.remove(v.info.id);
   }
 
   list() {
     return [...this.villagers.values()].map((v) => ({
-      id: v.info.id, name: v.info.name, job: JOB_NAMES[v.job], state: v.state, carried: v.carried, x: v.pos.x, y: v.pos.y, z: v.pos.z,
+      id: v.info.id, name: v.info.name, job: JOB_NAMES[v.job], state: v.state, carried: v.carried, hp: v.hp, x: v.pos.x, y: v.pos.y, z: v.pos.z,
     }));
   }
 
@@ -121,11 +157,13 @@ export class VillagerRenderer {
       let dy = b.yaw - v.yaw;
       dy = Math.atan2(Math.sin(dy), Math.cos(dy));
       v.yaw += dy * Math.min(1, dt * 12);
-      v.job = b.job; v.state = b.state; v.carried = b.carried;
+      v.job = b.job; v.state = b.state; v.carried = b.carried; v.hp = b.hp;
       v.phase += dt * (v.speed > 0.3 ? v.speed * 2.6 : 0);
       this.writeInstance(i++, v, time);
-      v.label.position.set(nx, ny + 2.05, nz);
-      v.label.visible = camera.position.distanceTo(v.pos) < 16;
+      if (v.label) {
+        v.label.position.set(nx, ny + 2.05, nz);
+        v.label.visible = camera.position.distanceTo(v.pos) < 16;
+      }
     }
     for (const mesh of Object.values(this.meshes)) {
       mesh.count = i;
@@ -135,24 +173,35 @@ export class VillagerRenderer {
   }
 
   private writeInstance(i: number, v: V, time: number): void {
+    const goblin = v.job === Job.RAIDER;
     this.root.makeRotationY(v.yaw).setPosition(v.pos);
+    if (goblin) this.root.multiply(this.tmp.makeScale(0.82, 0.82, 0.82));
     const walk = v.speed > 0.3 ? Math.sin(v.phase) * 0.6 : 0;
     const working = v.state === VillagerState.HARVESTING || v.state === VillagerState.BUILDING || v.state === VillagerState.CRAFTING;
-    const chop = working ? -1.2 + Math.sin(time * 0.012 + v.info.id) * 0.9 : 0;
-    const carrying = v.carried !== Item.NONE;
+    const fighting = v.state === VillagerState.FIGHTING;
+    const chop = working ? -1.2 + Math.sin(time * 0.012 + v.info.id) * 0.9 : fighting ? -1.4 + Math.sin(time * 0.016 + v.info.id) * 1.1 : 0;
+    const carrying = v.carried !== Item.NONE && !goblin;
     const carpenter = v.job === Job.CARPENTER;
+    const footman = v.job === Job.FOOTMAN;
+    const worker = v.job === Job.WORKER;
+    const cower = v.state === VillagerState.SHELTERING ? 0.5 : 0;
+    const armR = carrying ? -2.6 : working || fighting ? chop : walk * 0.8;
     const swing: Record<PartName, number> = {
-      legL: walk, legR: -walk, armL: carrying ? -2.6 : -walk * 0.8, armR: carrying ? -2.6 : working ? chop : walk * 0.8,
-      body: 0, apron: 0, head: 0, brim: 0, crown: 0, cap: 0, carry: 0, saw: working ? chop : walk * 0.8,
+      legL: walk, legR: -walk, armL: carrying ? -2.6 : footman ? -0.6 - (fighting ? 0.4 : 0) : -walk * 0.8 - cower, armR,
+      body: cower * 0.3, apron: 0, head: 0, brim: 0, crown: 0, cap: 0, carry: 0, saw: armR, sword: armR, club: armR, shield: -0.6 - (fighting ? 0.4 : 0),
+      trim: 0, ears: 0,
     };
     const visible: Record<PartName, boolean> = {
       legL: true, legR: true, body: true, armL: true, armR: true, head: true,
-      apron: carpenter, cap: carpenter, saw: carpenter && !carrying, brim: !carpenter, crown: !carpenter, carry: carrying,
+      apron: carpenter, cap: carpenter || footman, saw: carpenter && !carrying, brim: worker, crown: worker, carry: carrying,
+      sword: footman && !carrying, shield: footman && !carrying, trim: footman, ears: goblin, club: goblin,
     };
-    const skin = SKIN[v.info.id % SKIN.length]!;
+    const skin = goblin ? GOBLIN_SKIN : SKIN[v.info.id % SKIN.length]!;
+    const tunic = TUNIC[v.job] ?? 0x8b6d3f;
     const colors: Record<PartName, number> = {
-      legL: 0x5a4632, legR: 0x5a4632, body: TUNIC[v.job] ?? 0x8b6d3f, armL: TUNIC[v.job] ?? 0x8b6d3f, armR: TUNIC[v.job] ?? 0x8b6d3f,
-      head: skin, apron: 0x6b4226, cap: 0x9c3b2e, brim: 0xd8b45a, crown: 0xcaa24c, carry: ITEM_COLOR[v.carried] ?? 0xffffff, saw: 0xc9ccd6,
+      legL: goblin ? 0x3e3222 : 0x5a4632, legR: goblin ? 0x3e3222 : 0x5a4632, body: tunic, armL: goblin ? skin : tunic, armR: goblin ? skin : tunic,
+      head: skin, apron: 0x6b4226, cap: footman ? 0x9aa3ad : 0x9c3b2e, brim: 0xd8b45a, crown: 0xcaa24c, carry: ITEM_COLOR[v.carried] ?? 0xffffff,
+      saw: 0xc9ccd6, sword: 0xdfe4ec, shield: 0x8a5a2e, trim: 0xb9c0c9, ears: skin, club: 0x5e3b1e,
     };
     for (const name of Object.keys(PARTS) as PartName[]) {
       const def = PARTS[name];
@@ -172,12 +221,12 @@ export class VillagerRenderer {
   }
 
   get count(): number {
-    return this.villagers.size;
+    return this.villagers.size - this.raiderCount;
   }
 
   summary(): string {
     const counts = new Map<number, number>();
-    for (const v of this.villagers.values()) counts.set(v.info.job, (counts.get(v.info.job) ?? 0) + 1);
+    for (const v of this.villagers.values()) if (v.info.job !== Job.RAIDER) counts.set(v.info.job, (counts.get(v.info.job) ?? 0) + 1);
     return [...counts].map(([j, n]) => `${n} ${JOB_NAMES[j]}${n > 1 ? 's' : ''}`).join(', ');
   }
 }
@@ -191,7 +240,7 @@ function makeLabel(name: string, job: number): THREE.Sprite {
   const w = Math.min(250, ctx.measureText(text).width + 20);
   ctx.fillStyle = 'rgba(40,26,16,0.6)';
   ctx.beginPath(); ctx.roundRect((256 - w) / 2, 14, w, 36, 10); ctx.fill();
-  ctx.fillStyle = job === Job.CARPENTER ? '#9fd4ff' : '#ffe2a8';
+  ctx.fillStyle = job === Job.CARPENTER ? '#9fd4ff' : job === Job.FOOTMAN ? '#d6dde6' : '#ffe2a8';
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
   ctx.fillText(text, 128, 33);
   const tex = new THREE.CanvasTexture(canvas);

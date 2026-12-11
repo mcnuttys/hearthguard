@@ -4,7 +4,7 @@ import { animateCommander, createCommanderMesh, type CommanderMesh } from './com
 
 const INTERP_DELAY_MS = 110; // ~2 server ticks of buffering
 
-interface Snapshot { tick: number; x: number; y: number; z: number; yaw: number; state: number }
+interface Snapshot { tick: number; x: number; y: number; z: number; yaw: number; state: number; hp: number }
 
 interface Remote {
   info: PlayerInfo;
@@ -12,7 +12,11 @@ interface Remote {
   snaps: Snapshot[];
   lastX: number;
   lastZ: number;
+  hp: number;
+  downed: boolean;
 }
+
+export interface CommanderView { id: number; name: string; color: number; chassis: string; hp: number; downed: boolean; x: number; y: number; z: number }
 
 const lerpAngle = (a: number, b: number, t: number) => {
   let d = (b - a) % (Math.PI * 2);
@@ -38,7 +42,7 @@ export class RemoteCommanders {
     const mesh = createCommanderMesh(info.color, info.name);
     mesh.root.visible = false;
     this.group.add(mesh.root);
-    this.remotes.set(info.id, { info, mesh, snaps: [], lastX: 0, lastZ: 0 });
+    this.remotes.set(info.id, { info, mesh, snaps: [], lastX: 0, lastZ: 0, hp: 1, downed: false });
   }
 
   remove(id: number): void {
@@ -61,7 +65,7 @@ export class RemoteCommanders {
       const r = this.remotes.get(e.id);
       if (!r) continue;
       if (r.snaps.length && r.snaps[r.snaps.length - 1]!.tick >= tick) continue;
-      r.snaps.push({ tick, x: e.x, y: e.y, z: e.z, yaw: e.yaw, state: e.state });
+      r.snaps.push({ tick, x: e.x, y: e.y, z: e.z, yaw: e.yaw, state: e.state, hp: e.hp });
       if (r.snaps.length > 40) r.snaps.shift();
     }
   }
@@ -86,10 +90,29 @@ export class RemoteCommanders {
       root.position.set(x, y, z);
       root.rotation.y = lerpAngle(a.yaw, b.yaw, k);
       const speed = dt > 0 ? Math.hypot(x - r.lastX, z - r.lastZ) / dt : 0;
-      animateCommander(r.mesh, speed, b.state === CommanderState.Airborne, dt);
+      r.hp = b.hp;
+      r.downed = b.state === CommanderState.Downed;
+      r.mesh.downed = r.downed;
+      animateCommander(r.mesh, r.downed ? 0 : speed, b.state === CommanderState.Airborne, dt);
       r.lastX = x;
       r.lastZ = z;
     }
+  }
+
+  setChassis(id: number, chassis: PlayerInfo['chassis']): void {
+    const r = this.remotes.get(id);
+    if (r) r.info.chassis = chassis;
+  }
+
+  swing(id: number): void {
+    const r = this.remotes.get(id);
+    if (r) r.mesh.attackT = 0.35;
+  }
+
+  views(): CommanderView[] {
+    return [...this.remotes.values()].filter((r) => r.mesh.root.visible).map((r) => ({
+      id: r.info.id, name: r.info.name, color: r.info.color, chassis: r.info.chassis, hp: r.hp, downed: r.downed, ...r.mesh.root.position,
+    }));
   }
 
   positions(): Array<{ id: number; name: string; x: number; y: number; z: number }> {

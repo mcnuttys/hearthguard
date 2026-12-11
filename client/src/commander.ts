@@ -23,6 +23,11 @@ export interface CommanderMesh {
   armL: THREE.Object3D;
   armR: THREE.Object3D;
   phase: number;
+  /** Seconds left in the current melee swing. */
+  attackT: number;
+  downed: boolean;
+  /** Smoothed 0..1 how far the chassis has toppled. */
+  topple: number;
 }
 
 /** A small Rune-Construct Commander: stone golem body, team-coloured pauldrons, glowing rune visor. Origin at feet, facing +Z. */
@@ -52,7 +57,7 @@ export function createCommanderMesh(color: number, name?: string): CommanderMesh
   part(GEO.visor, RUNE, 0, 1.55, 0.24);
   part(GEO.crest, accent, 0, 1.76, 0);
   if (name) root.add(makeNameTag(name, color));
-  return { root, legL, legR, armL, armR, phase: 0 };
+  return { root, legL, legR, armL, armR, phase: 0, attackT: 0, downed: false, topple: 0 };
 }
 
 /** Swing limbs according to horizontal speed (voxels/s). */
@@ -64,6 +69,15 @@ export function animateCommander(c: CommanderMesh, speed: number, airborne: bool
   c.legR.rotation.x = -s;
   c.armL.rotation.x = -s * 0.8;
   c.armR.rotation.x = s * 0.8;
+  if (c.attackT > 0) {
+    c.attackT = Math.max(0, c.attackT - dt);
+    const k = 1 - c.attackT / 0.35; // 0..1 through the swing
+    c.armR.rotation.x = -2.6 + Math.sin(k * Math.PI) * -0.2 + k * 3.2;
+  }
+  // A downed Rune-Construct topples forward and its limbs go slack.
+  c.topple += ((c.downed ? 1 : 0) - c.topple) * Math.min(1, dt * 6);
+  c.root.rotation.x = c.topple * (Math.PI / 2 - 0.15);
+  if (c.downed) { c.legL.rotation.x = c.legR.rotation.x = 0; c.armL.rotation.x = c.armR.rotation.x = -0.3; }
 }
 
 function makeNameTag(text: string, color: number): THREE.Sprite {

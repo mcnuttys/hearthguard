@@ -21,6 +21,28 @@
       <span class="res"><span class="res-swatch stone"></span>Stone <b id="res-stone">0</b></span>
       <span id="mode-label" class="dim">Explore · B to build</span>
     </div>
+    <div id="hud-clock" class="panel">
+      <span id="clock-icon">☀</span><span id="clock-label">Day 1</span>
+      <button id="bell-btn" title="Ring the Town Bell (G)">🔔 Ring Town Bell <span class="dim">G</span></button>
+    </div>
+    <div id="hud-combat" class="panel">
+      <div class="hp-row">
+        <span id="chassis-badge" class="badge">V</span>
+        <div id="hp-bar"><i id="hp-fill"></i><span id="hp-text">100 / 100</span></div>
+      </div>
+      <div id="chassis-name" class="dim">Vanguard-Rig · V to switch chassis</div>
+      <div id="abilities">
+        <span class="ab" id="ab-attack"><b>Q</b> Strike</span>
+        <span class="ab" id="ab-cleave"><b>Z</b> Cleave<i id="cleave-cd"></i></span>
+        <span class="ab"><b>F</b> Rally</span>
+      </div>
+    </div>
+    <div id="banner" class="hidden"></div>
+    <div id="downed" class="hidden"><div class="title">Chassis disabled</div><div id="downed-text"></div></div>
+    <div id="revive-bar" class="panel hidden"><div id="revive-label"></div><div class="bar"><i id="revive-fill"></i></div></div>
+    <div id="tac-hint" class="panel hidden">
+      <b>Strategic view</b> · Click the ground to send your Footmen to hold it · <b>F</b> Footmen follow you · Right-drag to turn · Scroll in to return
+    </div>
     <div id="build-menu" class="panel hidden">
       <div class="title">Build Mode <span class="dim">(B)</span></div>
       <div>Mode: <b id="bp-mode">Presets</b></div>
@@ -50,7 +72,7 @@
     <div id="overlay">
       <div class="card">
         <h1>Hearthguard</h1>
-        <p class="sub">Phase 1 · Voxel sandbox</p>
+        <p class="sub">Co-op colony defence</p>
         <p id="overlay-status">Connecting…</p>
         <button id="play">Click to play</button>
         <table class="controls">
@@ -60,11 +82,17 @@
           <tr><td>Mouse</td><td>Look / orbit camera</td></tr>
           <tr><td>Left click</td><td>Dig block</td></tr>
           <tr><td>Right click</td><td>Place block</td></tr>
-          <tr><td>1–7 / wheel</td><td>Choose block</td></tr>
+          <tr><td>1–8</td><td>Choose block</td></tr>
+          <tr><td>Mouse wheel</td><td>Zoom out to the strategic map and back</td></tr>
+          <tr><td>Q / LMB near goblins</td><td>Strike</td></tr>
+          <tr><td>Z</td><td>Vanguard Cleave + Taunt</td></tr>
+          <tr><td>G</td><td>Ring the Town Bell</td></tr>
+          <tr><td>F</td><td>Rally Footmen (or use a workbench you aim at)</td></tr>
+          <tr><td>Hold E</td><td>Revive a downed ally / reforge at the Hearth</td></tr>
+          <tr><td>V</td><td>Switch chassis</td></tr>
           <tr><td>B</td><td>Build mode (R rotate, C custom plan)</td></tr>
           <tr><td>E / hold LMB</td><td>Build-beam on a blueprint</td></tr>
           <tr><td>H</td><td>Harvest mode: click a tree / drag over rock</td></tr>
-          <tr><td>F</td><td>Use the workbench you're looking at</td></tr>
           <tr><td>Esc</td><td>Release mouse</td></tr>
         </table>
         <p class="dim">Share this page's URL so friends join the same room.</p>

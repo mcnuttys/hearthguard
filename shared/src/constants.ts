@@ -36,4 +36,6 @@ export const enum CommanderState {
   Idle = 0,
   Walking = 1,
   Airborne = 2,
+  /** Deactivated Rune-Construct: 0 HP, waiting for revival. */
+  Downed = 3,
 }

@@ -29,6 +29,8 @@ const stock = (p) => hg(p, () => window.hearthguard.stockpile());
 const toasts = (p) => p.evaluate(() => [...document.querySelectorAll('.toast')].map((t) => t.textContent));
 
 const A = await open('Aldric');
+// Keep this long test in daylight: no goblin raids (honoured when the server runs with HEARTHGUARD_DEBUG=1).
+await A.evaluate(() => window.hearthguard.send({ t: 'debug', cmd: 'freezeClock' }));
 const B = await open('Bryn');
 await sleep(1500);
 

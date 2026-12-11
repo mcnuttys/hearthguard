@@ -107,12 +107,17 @@ export class TownView {
     this.marksDirty = true;
   }
 
+  /** 0 by day, 1 at night: the hearth burns brighter and reaches further after dark. */
+  night = 0;
+
   update(time: number): void {
     // Flickering hearth fire.
     const a = this.fire.getObjectByName('a')!, b = this.fire.getObjectByName('b')!;
     const f = 1 + Math.sin(time * 0.013) * 0.08 + Math.sin(time * 0.031) * 0.06;
     a.scale.set(1, f, 1); b.scale.set(1, 2 - f, 1);
-    this.fireLight.intensity = 5.5 + Math.sin(time * 0.02) * 0.8 + Math.sin(time * 0.047) * 0.5;
+    this.fireLight.intensity = (5.5 + Math.sin(time * 0.02) * 0.8 + Math.sin(time * 0.047) * 0.5) * (1 + this.night * 1.6);
+    this.fireLight.distance = 16 + this.night * 12;
+    this.fireLight.color.setHex(this.night > 0.5 ? 0xff8a30 : 0xff9a40);
     this.markMat.opacity = 0.22 + Math.sin(time * 0.006) * 0.1;
     if (this.itemsDirty) this.rebuildItems(time);
     else this.animateTools(time);

@@ -2,7 +2,10 @@ import * as THREE from 'three';
 import {
   BEAM_RANGE, BLOCKS, BLOCK_COST, Block, HARVEST_YIELD, RECIPES, type CraftOrder, type RecipeId, PLACEABLE, PLAYER_EYE, REACH, TICK_MS, commanderOverlapsCell, isDiggable, isReplaceable,
   isSolid, raycastVoxels, sanitizeRoom, type PlayerInfo, type ServerMessage, type Stockpile, type VoxelHit,
+  CHASSIS_INFO, CHASSIS_LIST, CLEAVE, COMMANDER_STATS, CommanderState, Job, REVIVE, type ChassisId,
 } from '@hearthguard/shared';
+import { DayNight } from './daynight';
+import { ScreenLayer } from './screenLayer';
 import { BeamRenderer } from './beam';
 import { BlueprintView } from './blueprintView';
 import { BuildController } from './build';
@@ -66,6 +69,19 @@ const villagers = new VillagerRenderer();
 scene.add(villagers.group);
 const townView = new TownView();
 scene.add(townView.group);
+const dayNight = new DayNight();
+const layer = new ScreenLayer(camera);
+// Cleave shockwave rings.
+const shockwaves: Array<{ mesh: THREE.Mesh; born: number }> = [];
+const shockGeo = new THREE.RingGeometry(0.85, 1, 40).rotateX(-Math.PI / 2);
+function shockwave(x: number, y: number, z: number): void {
+  const mesh = new THREE.Mesh(shockGeo, new THREE.MeshBasicMaterial({ color: 0x9ff2ff, transparent: true, opacity: 0.9, side: THREE.DoubleSide, depthWrite: false }));
+  mesh.position.set(x, y + 0.15, z);
+  scene.add(mesh);
+  shockwaves.push({ mesh, born: performance.now() });
+}
+// Rally flag shown where Footmen were ordered to hold.
+let rallyPoint: [number, number, number] | null = null;
 let orders: CraftOrder[] = [];
 /** Which blueprint each Commander (by player id) is channelling its build-beam on. */
 const beamTargets = new Map<number, number>();
@@ -153,7 +169,8 @@ const net = new Connection(room, params.get('name'), {
     switch (msg.t) {
       case 'welcome':
         selfId = msg.id;
-        selfInfo = { id: msg.id, name: msg.name, color: msg.color };
+        selfInfo = { id: msg.id, name: msg.name, color: msg.color, chassis: msg.players.find((p) => p.id === msg.id)?.chassis ?? 'vanguard' };
+        renderCombatHud();
         me.pos.set(...msg.spawn);
         meMesh = createCommanderMesh(msg.color);
         scene.add(meMesh.root);
@@ -211,8 +228,72 @@ const net = new Connection(room, params.get('name'), {
         break;
       case 'villagerPromoted':
         villagers.promote(msg.id, msg.job);
-        toast(`${msg.name} picked up a Carpenter's Saw and is now a Carpenter!`);
+        toast(msg.job === Job.FOOTMAN ? `${msg.name} took up a Footman Sword and now guards the town!` : `${msg.name} picked up a Carpenter's Saw and is now a Carpenter!`);
         renderPlayers();
+        break;
+      case 'villagerDied':
+        villagers.remove(msg.id);
+        toast(`${msg.name} was slain by raiders.`, 'warn');
+        renderPlayers();
+        break;
+      case 'clock': {
+        const wasNight = dayNight.night;
+        dayNight.sync(msg.time, msg.dayLength, msg.day);
+        if (!wasNight && msg.night && clockSynced) banner('Night falls…');
+        if (wasNight && !msg.night && clockSynced) banner(`Dawn of day ${msg.day}`);
+        clockSynced = true;
+        break;
+      }
+      case 'bell':
+        bellAlert = msg.alert;
+        $('bell-btn').classList.toggle('alert', msg.alert);
+        $('bell-btn').innerHTML = msg.alert ? '🔔 Bell ringing · <span class="dim">G to stand down</span>' : '🔔 Ring Town Bell <span class="dim">G</span>';
+        toast(msg.alert ? `${msg.by} rang the Town Bell! Villagers are sheltering at the Hearth.` : `${msg.by}: all clear, back to work.`, msg.alert ? 'warn' : 'info');
+        break;
+      case 'raid':
+        banner(`Goblin raid! ${msg.count} raiders approach`, true);
+        toast(bellAlert ? 'Raiders sighted! Defend the Hearth.' : 'Raiders sighted! Ring the Town Bell (G) to shelter your villagers.', 'warn');
+        break;
+      case 'raidOver':
+        banner(msg.fled > 0 ? `Dawn: ${msg.fled} goblins fled` : `Raid repelled! ${msg.defeated} goblins defeated`);
+        if (bellAlert) toast('The raid is over. Ring the bell again (G) to send everyone back to work.');
+        break;
+      case 'hits':
+        for (const h of msg.hits) {
+          if (h.amount === 0) {
+            if (h.kind === 'c') shockwave(h.x, h.y, h.z);
+            else layer.float('Plunder!', 'info', h.x, h.y, h.z, 1100);
+            continue;
+          }
+          layer.float(h.killed && h.kind === 'r' ? `${h.amount} ✖` : String(h.amount), h.kind, h.x, h.y, h.z);
+          if (h.kind === 'c' && h.id === selfId) hurtFlash = 1;
+        }
+        break;
+      case 'downed':
+        if (msg.id === selfId) { selfDowned = true; banner('Your chassis is down!', true); }
+        else toast(`${msg.name} is down! Hold E beside them, or reforge them at the Hearth (${REVIVE.hearthStoneCost} stone).`, 'warn');
+        break;
+      case 'revived':
+        if (msg.id === selfId) {
+          selfDowned = false;
+          selfHp = COMMANDER_STATS.maxHp * REVIVE.reviveHpFraction;
+          toast(msg.hearth ? `Reforged at the Town Hearth by ${msg.by}.` : `${msg.by} brought you back online!`);
+        } else toast(`${msg.name} is back in the fight (revived by ${msg.by}).`);
+        break;
+      case 'chassis':
+        if (msg.id === selfId && selfInfo) { selfInfo.chassis = msg.chassis; renderCombatHud(); toast(`Chassis: ${CHASSIS_INFO[msg.chassis].name}. ${CHASSIS_INFO[msg.chassis].blurb}`); }
+        else remotes.setChassis(msg.id, msg.chassis);
+        break;
+      case 'rally':
+        if (msg.point) rallyPoint = msg.point;
+        if (msg.by === selfId) {
+          if (msg.point) toast(`${msg.following.length} Footm${msg.following.length === 1 ? 'an is' : 'en are'} moving to hold that point.`);
+          else if (msg.following.length) { rallyPoint = null; toast(`${msg.following.length} Footm${msg.following.length === 1 ? 'an is' : 'en are'} following you. Press F again to release them.`); }
+          else toast('Footmen released to patrol the town.');
+        }
+        break;
+      case 'cooldown':
+        cleaveReadyAt = performance.now() + msg.readyIn;
         break;
       case 'items':
         townView.setItems(msg.added, msg.removed);
@@ -242,7 +323,14 @@ const net = new Connection(room, params.get('name'), {
   },
   onChunk: (cx, cy, cz, data) => world.addChunk(cx, cy, cz, data),
   onChunkUnload: (cx, cy, cz) => world.removeChunk(cx, cy, cz),
-  onEntities: (tick, entities) => remotes.ingest(tick, entities),
+  onEntities: (tick, entities) => {
+    remotes.ingest(tick, entities);
+    const mine = entities.find((e) => e.id === selfId);
+    if (mine) {
+      selfHp = mine.hp * COMMANDER_STATS.maxHp;
+      selfDowned = mine.state === CommanderState.Downed;
+    }
+  },
   onVillagers: (tick, list) => villagers.ingest(tick, list),
   onClose: (reason) => {
     overlayDismissed = false;
@@ -250,6 +338,85 @@ const net = new Connection(room, params.get('name'), {
     $('overlay').classList.remove('hidden');
   },
 });
+
+// ---------- combat & defence HUD ----------
+let selfHp: number = COMMANDER_STATS.maxHp;
+let selfDowned = false;
+let downedSince = 0;
+let bellAlert = false;
+let clockSynced = false;
+let cleaveReadyAt = 0;
+let nextStrikeAt = 0;
+let hurtFlash = 0;
+let reviving: { started: number; label: string } | null = null;
+const bannerEl = $('banner');
+let bannerTimer = 0;
+function banner(text: string, danger = false): void {
+  bannerEl.textContent = text;
+  bannerEl.classList.toggle('danger', danger);
+  bannerEl.classList.remove('hidden');
+  clearTimeout(bannerTimer);
+  bannerTimer = window.setTimeout(() => bannerEl.classList.add('hidden'), 3200);
+}
+function renderCombatHud(): void {
+  const c = selfInfo?.chassis ?? 'vanguard';
+  $('chassis-badge').textContent = CHASSIS_INFO[c].badge;
+  $('chassis-name').textContent = `${CHASSIS_INFO[c].name} · V to switch chassis`;
+  $('chassis-name').title = CHASSIS_INFO[c].blurb;
+  $('ab-cleave').classList.toggle('off', c !== 'vanguard');
+}
+function cycleChassis(): void {
+  const c = selfInfo?.chassis ?? 'vanguard';
+  const next = CHASSIS_LIST[(CHASSIS_LIST.indexOf(c) + 1) % CHASSIS_LIST.length]! as ChassisId;
+  net.send({ t: 'chassis', chassis: next });
+}
+$('bell-btn').onclick = () => net.send({ t: 'bell' });
+
+/** Nearest raider within striking distance of the local Commander (preferring the one in front). */
+function strikeTarget(maxDist = COMMANDER_STATS.range + 0.6): number | undefined {
+  let best: number | undefined, bs = Infinity;
+  const fx = Math.sin(me.yaw), fz = Math.cos(me.yaw);
+  for (const u of villagers.units()) {
+    if (u.job !== Job.RAIDER) continue;
+    const dx = u.pos.x - me.pos.x, dz = u.pos.z - me.pos.z, d = Math.hypot(dx, dz);
+    if (d > maxDist || Math.abs(u.pos.y - me.pos.y) > 2.2) continue;
+    const score = d - (d > 0.5 ? (dx * fx + dz * fz) / d : 1) * 1.5;
+    if (score < bs) { bs = score; best = u.id; }
+  }
+  return best;
+}
+function strike(): void {
+  if (selfDowned || performance.now() < nextStrikeAt) return;
+  nextStrikeAt = performance.now() + COMMANDER_STATS.cooldown * 1000;
+  const target = strikeTarget();
+  // Face the goblin you're hitting so the swing reads correctly.
+  if (target !== undefined) {
+    const u = villagers.units().find((u) => u.id === target);
+    if (u) me.yaw = Math.atan2(u.pos.x - me.pos.x, u.pos.z - me.pos.z);
+  }
+  if (meMesh) meMesh.attackT = 0.35;
+  net.send({ t: 'attack', ...(target !== undefined ? { target } : {}) });
+}
+function cleave(): void {
+  if (selfDowned) return;
+  if (selfInfo?.chassis !== 'vanguard') { toast('Cleave and Taunt need the Vanguard-Rig chassis (V to switch).', 'warn'); return; }
+  if (performance.now() < cleaveReadyAt) return;
+  if (meMesh) meMesh.attackT = 0.35;
+  net.send({ t: 'cleave' });
+}
+/** What holding E would do right now: revive a downed ally beside you, or reforge one at the Hearth. */
+function reviveContext(): { label: string } | null {
+  if (selfDowned) return null;
+  const downed = remotes.views().filter((r) => r.downed);
+  if (downed.length === 0) return null;
+  const near = downed.find((d) => Math.hypot(d.x - me.pos.x, d.z - me.pos.z) <= REVIVE.fieldRange && Math.abs(d.y - me.pos.y) < 2.5);
+  if (near) return { label: `Reviving ${near.name}…` };
+  const h = townView.town?.hearth;
+  if (h && Math.hypot(h[0] + 0.5 - me.pos.x, h[2] + 0.5 - me.pos.z) <= REVIVE.hearthRange) {
+    return { label: `Reforging ${downed[0]!.name} at the Hearth (${REVIVE.hearthStoneCost} stone)…` };
+  }
+  return null;
+}
 
 // ---------- build mode ----------
 const build = new BuildController(scene, blueprints, (m) => net.send(m), toast, () => selfInfo?.name ?? 'Commander');
@@ -338,32 +505,71 @@ addEventListener('keydown', (e) => {
     case 'KeyF':
       if (openBench) openBench = null;
       else if (target && world.getBlock(target.x, target.y, target.z) === Block.WORKBENCH) openBench = [target.x, target.y, target.z];
+      else net.send({ t: 'rally' });
       renderCraftPanel();
       break;
+    case 'KeyQ': strike(); break;
+    case 'KeyZ': cleave(); break;
+    case 'KeyG': net.send({ t: 'bell' }); break;
+    case 'KeyV': if (!build.active) cycleChassis(); break;
     case 'KeyC': if (build.active) { build.setCustom(!build.custom); renderMode(); } break;
     case 'KeyR': if (build.active && !build.custom) build.rotate(); break;
     case 'Enter': if (build.custom) build.confirmPlan(); break;
-    case 'KeyE': beamOnTargetOrNearest(); break;
+    case 'KeyE': {
+      const rc = reviveContext();
+      if (rc) { reviving = { started: performance.now(), label: rc.label }; net.send({ t: 'revive', active: true }); }
+      else beamOnTargetOrNearest();
+      break;
+    }
     case 'KeyX': if (build.active && bpTarget !== null) net.send({ t: 'cancelBlueprint', id: bpTarget }); break;
   }
   if (e.code === 'Space') e.preventDefault();
 });
 addEventListener('keyup', (e) => {
   keys.delete(e.code);
-  if (e.code === 'KeyE') setLocalBeam(null);
+  if (e.code === 'KeyE') {
+    setLocalBeam(null);
+    if (reviving) { reviving = null; net.send({ t: 'revive', active: false }); }
+  }
 });
-addEventListener('blur', () => { keys.clear(); setLocalBeam(null); });
+addEventListener('blur', () => {
+  keys.clear();
+  setLocalBeam(null);
+  if (reviving) { reviving = null; net.send({ t: 'revive', active: false }); }
+});
 const locked = () => document.pointerLockElement === canvas;
 let overlayDismissed = false;
 $('play').onclick = () => void canvas.requestPointerLock();
-canvas.addEventListener('click', () => { if (!locked()) void canvas.requestPointerLock(); });
+canvas.addEventListener('click', (e) => {
+  if (followCam.tactical > 0.5) { tacticalClick(e.clientX, e.clientY); return; }
+  if (!locked()) void canvas.requestPointerLock();
+});
+/** Strategic map: clicking the ground sends this Commander's Footmen (or the garrison) to hold that spot. */
+function tacticalClick(sx: number, sy: number): void {
+  const ndc = new THREE.Vector3((sx / innerWidth) * 2 - 1, -(sy / innerHeight) * 2 + 1, 0.5).unproject(camera);
+  const o = camera.position, dir = ndc.sub(o).normalize();
+  const hit = raycastVoxels(world.getBlock, o.x, o.y, o.z, dir.x, dir.y, dir.z, 400, (id) => id !== Block.AIR && id !== Block.WATER);
+  if (!hit) return;
+  net.send({ t: 'rallyPoint', x: hit.x + 0.5, y: hit.y + 1, z: hit.z + 0.5 });
+}
+let rightDrag = false;
+canvas.addEventListener('mousedown', (e) => { if (e.button === 2 && !locked()) rightDrag = true; });
+addEventListener('mouseup', (e) => { if (e.button === 2) rightDrag = false; });
 // The big card only shows before the first click (and after a disconnect); afterwards Esc just frees the mouse for the menus.
 document.addEventListener('pointerlockchange', () => {
   if (locked()) overlayDismissed = true;
   $('overlay').classList.toggle('hidden', overlayDismissed);
 });
-addEventListener('mousemove', (e) => { if (locked()) followCam.rotate(e.movementX, e.movementY); });
-addEventListener('wheel', (e) => { if (!build.active) selectSlot(selected + Math.sign(e.deltaY)); else if (!build.custom) build.select(build.selected + Math.sign(e.deltaY)); }, { passive: true });
+addEventListener('mousemove', (e) => {
+  if (locked()) followCam.rotate(e.movementX, e.movementY);
+  else if (rightDrag && followCam.tactical > 0.5) followCam.rotate(e.movementX, 0);
+});
+// The wheel is the strategic zoom: from over-the-shoulder all the way up to a top-down map and back.
+addEventListener('wheel', (e) => {
+  if (e.target !== canvas && !(e.target as HTMLElement).closest?.('#screen-layer')) return; // let menus scroll
+  const step = e.deltaMode === 1 ? e.deltaY * 0.04 : e.deltaY * 0.0011;
+  followCam.zoomBy(Math.max(-0.2, Math.min(0.2, step)));
+}, { passive: true });
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 canvas.addEventListener('mousedown', (e) => {
   if (!locked()) return;
@@ -379,6 +585,7 @@ canvas.addEventListener('mousedown', (e) => {
   if (e.button === 0) {
     if (bpTarget !== null) setLocalBeam(bpTarget);
     else if (build.active) build.placeAtPreview();
+    else if (strikeTarget(COMMANDER_STATS.range + 1.2) !== undefined) strike(); // goblins in reach: swing, don't dig
     else digTarget();
   } else if (e.button === 2 && !build.active) placeTarget();
 });
@@ -458,7 +665,8 @@ function updateTarget(): void {
   }
   const benchTarget = !harvestMode && !build.active && target && world.getBlock(target.x, target.y, target.z) === Block.WORKBENCH;
   const harvestable = harvestTarget && HARVEST_YIELD[world.getBlock(harvestTarget.x, harvestTarget.y, harvestTarget.z)] !== undefined;
-  const hint = openBench ? '' : benchTarget ? 'F: use workbench' : harvestMode ? (harvestable ? 'Click to mark for harvest' : 'Aim at a tree or rock') : '';
+  const rc = !reviving ? reviveContext() : null;
+  const hint = openBench ? '' : rc ? `Hold E: ${rc.label.replace('…', '').replace('Reviving', 'revive').replace('Reforging', 'reforge')}` : benchTarget ? 'F: use workbench' : harvestMode ? (harvestable ? 'Click to mark for harvest' : 'Aim at a tree or rock') : '';
   hintEl.textContent = hint;
   hintEl.classList.toggle('hidden', !hint);
   if (openBench && Math.hypot(openBench[0] + 0.5 - me.pos.x, openBench[2] + 0.5 - me.pos.z) > 10) { openBench = null; renderCraftPanel(); }
@@ -505,12 +713,14 @@ function frame(now: number): void {
     const ready = commanderChunkReady(me.pos, (cx, cy, cz) => world.isLoaded(cx, cy, cz));
     if (ready) {
       if (!spawned) { spawned = true; setStatus(`Connected as ${selfInfo?.name}`); }
-      me.update(dt, readInput(), followCam.yaw, world.getBlock);
+      if (!selfDowned) me.update(dt, readInput(), followCam.yaw, world.getBlock);
+      else { me.vel.set(0, 0, 0); me.state = CommanderState.Downed; }
     }
     if (meMesh) {
       meMesh.root.position.copy(me.pos);
       meMesh.root.rotation.y = me.yaw;
-      animateCommander(meMesh, Math.hypot(me.vel.x, me.vel.z), !me.onGround, dt);
+      meMesh.downed = selfDowned;
+      animateCommander(meMesh, selfDowned ? 0 : Math.hypot(me.vel.x, me.vel.z), !me.onGround, dt);
     }
     poseTimer += dt * 1000;
     if (poseTimer >= TICK_MS) {
@@ -536,8 +746,19 @@ function frame(now: number): void {
     beams.set(r.id, id !== undefined ? hand(new THREE.Vector3(r.x, r.y, r.z)) : null, id !== undefined ? blueprints.nextCell(id) : null, now);
   }
 
+  dayNight.update(dt);
+  dayNight.apply(scene, hemi, sun, SUN_OFFSET, followCam.extra);
+  townView.night = 1 - dayNight.daylight;
   sun.position.copy(me.pos).add(SUN_OFFSET);
   sun.target.position.copy(me.pos);
+  for (let i = shockwaves.length - 1; i >= 0; i--) {
+    const s = shockwaves[i]!, t = (now - s.born) / 450;
+    if (t >= 1) { scene.remove(s.mesh); (s.mesh.material as THREE.Material).dispose(); shockwaves.splice(i, 1); continue; }
+    s.mesh.scale.setScalar(0.5 + t * CLEAVE.radius);
+    (s.mesh.material as THREE.MeshBasicMaterial).opacity = 0.9 * (1 - t);
+  }
+  updateOverlay(now);
+  updateCombatHud(now);
 
   renderer.render(scene, camera);
 
@@ -552,6 +773,93 @@ function frame(now: number): void {
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
+
+// ---------- overlay: health bars, beacons, strategic-map icons ----------
+const JOB_CLASS: Record<number, string> = { [Job.WORKER]: 'worker', [Job.CARPENTER]: 'carpenter', [Job.FOOTMAN]: 'footman', [Job.RAIDER]: 'raider' };
+const hex = (c: number) => `#${c.toString(16).padStart(6, '0')}`;
+let wasTactical = false;
+function updateOverlay(now: number): void {
+  const tac = followCam.tactical;
+  const ground = 1 - tac;
+  layer.begin();
+  // Health bars at ground level: raiders always, wounded allies, and hurt Commanders.
+  if (ground > 0.05) {
+    for (const u of villagers.units()) {
+      const foe = u.job === Job.RAIDER;
+      if (!foe && u.hp > 0.995) continue;
+      if (camera.position.distanceTo(u.pos) > 40) continue;
+      layer.healthBar(`hp${u.id}`, u.pos.x, u.pos.y + (foe ? 1.75 : 2.3), u.pos.z, u.hp, foe ? 'foe' : 'ally', ground);
+    }
+    for (const r of remotes.views()) if (r.hp < 0.995 && !r.downed) layer.healthBar(`chp${r.id}`, r.x, r.y + 2.75, r.z, r.hp, 'commander', ground);
+  }
+  // Distress beacons for downed Commanders (visible at every zoom level).
+  for (const r of remotes.views()) {
+    if (r.downed) layer.place(`sos${r.id}`, 'ov beacon', r.x, r.y + 1.2, r.z, `${escapeHtml(r.name)} DOWN`);
+  }
+  if (tac > 0.02) {
+    for (const u of villagers.units()) layer.place(`u${u.id}`, `ov ico ${JOB_CLASS[u.job] ?? 'worker'}`, u.pos.x, u.pos.y + 1, u.pos.z, '<span></span>', tac);
+    const cmds = [
+      ...(selfInfo ? [{ id: selfId, name: 'You', color: selfInfo.color, chassis: selfInfo.chassis, x: me.pos.x, y: me.pos.y, z: me.pos.z, downed: selfDowned }] : []),
+      ...remotes.views(),
+    ];
+    for (const c of cmds) {
+      const badge = CHASSIS_INFO[c.chassis as ChassisId]?.badge ?? '?';
+      layer.place(`c${c.id}`, 'ov ico cmd', c.x, c.y + 1, c.z, `<span style="background:${hex(c.color)}">${badge}</span><em>${escapeHtml(c.name)}${c.downed ? ' (down)' : ''}</em>`, tac);
+    }
+    const h = townView.town?.hearth;
+    if (h) layer.place('hearth', 'ov ico hearth', h[0] + 0.5, h[1] + 1, h[2] + 0.5, '<span>🔥</span>', tac);
+    for (const bp of blueprints.list()) {
+      const t = blueprints.get(bp.id);
+      if (!t) continue;
+      const [ox, oy, oz] = t.origin;
+      const d = t.template.dimensions;
+      layer.place(`bp${bp.id}`, 'ov ico bp', ox + d.width / 2, oy + d.height, oz + d.depth / 2, `<span></span>${escapeHtml(t.template.name)}`, tac);
+    }
+    if (rallyPoint) layer.place('rally', 'ov ico rally', rallyPoint[0] + 0.5, rallyPoint[1] + 1, rallyPoint[2] + 0.5, '<span></span>🚩', tac);
+  }
+  layer.end(now);
+  // Entering the strategic view frees the mouse so the map can be clicked; scrolling back in, a click re-captures it.
+  const isTac = tac > 0.5;
+  if (isTac !== wasTactical) {
+    wasTactical = isTac;
+    document.body.classList.toggle('tactical', isTac);
+    $('tac-hint').classList.toggle('hidden', !isTac);
+    if (isTac && locked()) { overlayDismissed = true; document.exitPointerLock(); }
+  }
+}
+
+function updateCombatHud(now: number): void {
+  const hp = Math.max(0, Math.round(selfHp));
+  $('hp-fill').style.width = `${(hp / COMMANDER_STATS.maxHp) * 100}%`;
+  $('hp-text').textContent = selfDowned ? 'DOWNED' : `${hp} / ${COMMANDER_STATS.maxHp}`;
+  $('hp-bar').classList.toggle('low', hp < 35);
+  const cd = Math.max(0, cleaveReadyAt - now) / (CLEAVE.cooldown * 1000);
+  $('cleave-cd').style.width = `${(1 - cd) * 100}%`;
+  $('clock-icon').textContent = dayNight.night ? '☾' : '☀';
+  $('clock-label').textContent = dayNight.label();
+  // Downed screen with the recall countdown.
+  if (selfDowned && !downedSince) downedSince = now;
+  if (!selfDowned) downedSince = 0;
+  $('downed').classList.toggle('hidden', !selfDowned);
+  if (selfDowned) {
+    const alone = remotes.views().length === 0 || remotes.views().every((r) => r.downed);
+    const left = Math.max(0, REVIVE.soloSeconds - (now - downedSince) / 1000);
+    $('downed-text').textContent = alone
+      ? `The Town Hearth is recharging your Rune-Construct… ${left.toFixed(0)}s`
+      : `A teammate can revive you by holding E beside your chassis, or reforge you at the Town Hearth for ${REVIVE.hearthStoneCost} stone.`;
+  }
+  // Local revive progress (the server decides; this mirrors its 3-second channel).
+  if (reviving && !reviveContext()) { reviving = null; net.send({ t: 'revive', active: false }); }
+  $('revive-bar').classList.toggle('hidden', !reviving);
+  if (reviving) {
+    $('revive-label').textContent = reviving.label;
+    $('revive-fill').style.width = `${Math.min(100, ((now - reviving.started) / (REVIVE.seconds * 1000)) * 100)}%`;
+  }
+  if (hurtFlash > 0) {
+    hurtFlash = Math.max(0, hurtFlash - 0.05);
+    canvas.style.filter = hurtFlash > 0 ? `saturate(${1 + hurtFlash}) brightness(${1 + hurtFlash * 0.25}) sepia(${hurtFlash * 0.4})` : '';
+  }
+}
 
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight;
@@ -602,5 +910,14 @@ Object.assign(window, {
     craft: (r: RecipeId) => queueRecipe(r),
     pressKey: (code: string) => dispatchEvent(new KeyboardEvent('keydown', { code })),
     nearestBlueprint: () => blueprints.nearest(eye(), BEAM_RANGE),
+    combat: () => ({ hp: selfHp, downed: selfDowned, chassis: selfInfo?.chassis, alert: bellAlert, time: dayNight.time, night: dayNight.night,
+      daylight: dayNight.daylight, zoom: followCam.zoom, tactical: followCam.tactical, raiders: villagers.raiderCount, rallyPoint }),
+    units: () => villagers.units().map((u) => ({ id: u.id, job: u.job, state: u.state, hp: u.hp, x: u.pos.x, y: u.pos.y, z: u.pos.z })),
+    commanders: () => remotes.views(),
+    send: (m: unknown) => net.send(m as never),
+    zoom: (z: number) => { followCam.zoomTarget = z; },
+    teleport: (x: number, y: number, z: number) => { me.pos.set(x, y, z); me.vel.set(0, 0, 0); },
+    tacticalClick: (x: number, y: number) => tacticalClick(x, y),
+    project: (x: number, y: number, z: number) => layer.project(x, y, z),
   },
 });

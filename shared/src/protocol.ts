@@ -2,6 +2,7 @@ import type { BlueprintInstance, BlueprintTemplate } from './blueprint';
 import { CHUNK_VOLUME } from './constants';
 import type { ResourceType, Stockpile } from './resources';
 import type { CraftOrder, JobId, RecipeId, TownInfo, VillagerInfo, WorldItem } from './villager';
+import type { ChassisId, HitEvent } from './combat';
 
 /**
  * Hybrid protocol.
@@ -11,21 +12,22 @@ import type { CraftOrder, JobId, RecipeId, TownInfo, VillagerInfo, WorldItem } f
 export const enum BinOp {
   /** S->C: [u8 op][3 pad][i32 cx][i32 cy][i32 cz][RLE payload] */
   Chunk = 1,
-  /** S->C: [u8 op][3 pad][u32 tick][f32 * 6 * n : id,x,y,z,yaw,state] */
+  /** S->C: [u8 op][3 pad][u32 tick][f32 * 7 * n : id,x,y,z,yaw,state,hpFraction] */
   Entities = 2,
   /** S->C: [u8 op][3 pad][i32 cx][i32 cy][i32 cz] */
   ChunkUnload = 3,
-  /** S->C (MSG_VILLAGER_TICK): [u8 op][3 pad][u32 tick][f32 * 8 * n : id,x,y,z,yaw,job,state,carried] */
+  /** S->C (MSG_VILLAGER_TICK): [u8 op][3 pad][u32 tick][f32 * 9 * n : id,x,y,z,yaw,job,state,carried,hpFraction]
+   *  Carries villagers and raiders (job RAIDER). */
   Villagers = 4,
   /** C->S: [u8 op][3 pad][f32 x,y,z,yaw,state] */
   Pose = 10,
 }
 
-export const ENTITY_STRIDE = 6;
-export const VILLAGER_STRIDE = 8;
+export const ENTITY_STRIDE = 7;
+export const VILLAGER_STRIDE = 9;
 
 export interface VillagerTransform {
-  id: number; x: number; y: number; z: number; yaw: number; job: number; state: number; carried: number;
+  id: number; x: number; y: number; z: number; yaw: number; job: number; state: number; carried: number; hp: number;
 }
 
 export function encodeVillagers(tick: number, vs: readonly VillagerTransform[]): Uint8Array {
@@ -34,7 +36,7 @@ export function encodeVillagers(tick: number, vs: readonly VillagerTransform[]):
   dv.setUint8(0, BinOp.Villagers);
   dv.setUint32(4, tick >>> 0, true);
   const f = new Float32Array(buf, 8);
-  vs.forEach((v, i) => f.set([v.id, v.x, v.y, v.z, v.yaw, v.job, v.state, v.carried], i * VILLAGER_STRIDE));
+  vs.forEach((v, i) => f.set([v.id, v.x, v.y, v.z, v.yaw, v.job, v.state, v.carried, v.hp], i * VILLAGER_STRIDE));
   return new Uint8Array(buf);
 }
 
@@ -43,7 +45,7 @@ export function decodeVillagers(buf: ArrayBuffer): { tick: number; villagers: Vi
   const f = new Float32Array(buf, 8, (buf.byteLength - 8) / 4);
   const villagers: VillagerTransform[] = [];
   for (let i = 0; i + VILLAGER_STRIDE <= f.length; i += VILLAGER_STRIDE)
-    villagers.push({ id: f[i]!, x: f[i + 1]!, y: f[i + 2]!, z: f[i + 3]!, yaw: f[i + 4]!, job: f[i + 5]!, state: f[i + 6]!, carried: f[i + 7]! });
+    villagers.push({ id: f[i]!, x: f[i + 1]!, y: f[i + 2]!, z: f[i + 3]!, yaw: f[i + 4]!, job: f[i + 5]!, state: f[i + 6]!, carried: f[i + 7]!, hp: f[i + 8]! });
   return { tick: dv.getUint32(4, true), villagers };
 }
 
@@ -124,6 +126,8 @@ export interface EntityState {
   z: number;
   yaw: number;
   state: number;
+  /** HP as a fraction of max (0..1). */
+  hp: number;
 }
 
 export function encodeEntities(tick: number, entities: readonly EntityState[]): Uint8Array {
@@ -133,7 +137,7 @@ export function encodeEntities(tick: number, entities: readonly EntityState[]): 
   dv.setUint32(4, tick >>> 0, true);
   const f = new Float32Array(buf, 8);
   entities.forEach((e, i) => {
-    f.set([e.id, e.x, e.y, e.z, e.yaw, e.state], i * ENTITY_STRIDE);
+    f.set([e.id, e.x, e.y, e.z, e.yaw, e.state, e.hp], i * ENTITY_STRIDE);
   });
   return new Uint8Array(buf);
 }
@@ -144,7 +148,7 @@ export function decodeEntities(buf: ArrayBuffer): { tick: number; entities: Enti
   const f = new Float32Array(buf, 8, (buf.byteLength - 8) / 4);
   const entities: EntityState[] = [];
   for (let i = 0; i + ENTITY_STRIDE <= f.length; i += ENTITY_STRIDE)
-    entities.push({ id: f[i]!, x: f[i + 1]!, y: f[i + 2]!, z: f[i + 3]!, yaw: f[i + 4]!, state: f[i + 5]! });
+    entities.push({ id: f[i]!, x: f[i + 1]!, y: f[i + 2]!, z: f[i + 3]!, yaw: f[i + 4]!, state: f[i + 5]!, hp: f[i + 6]! });
   return { tick, entities };
 }
 
@@ -169,6 +173,7 @@ export interface PlayerInfo {
   id: number;
   name: string;
   color: number;
+  chassis: ChassisId;
 }
 
 export type ServerMessage =
@@ -184,6 +189,18 @@ export type ServerMessage =
   | { t: 'harvestMarks'; added: number[]; removed: number[] }
   | { t: 'orders'; orders: CraftOrder[] }
   | { t: 'town'; town: TownInfo }
+  /** Day/night clock: time of day 0..1 (0 = dawn), seconds per full day, and whether it is night. */
+  | { t: 'clock'; time: number; dayLength: number; night: boolean; day: number }
+  | { t: 'bell'; alert: boolean; by: string }
+  | { t: 'raid'; count: number; day: number }
+  | { t: 'raidOver'; defeated: number; fled: number }
+  | { t: 'hits'; hits: HitEvent[] }
+  | { t: 'villagerDied'; id: number; name: string }
+  | { t: 'downed'; id: number; name: string }
+  | { t: 'revived'; id: number; name: string; by: string; x: number; y: number; z: number; hearth: boolean }
+  | { t: 'chassis'; id: number; chassis: ChassisId }
+  | { t: 'rally'; by: number; following: number[]; point: [number, number, number] | null }
+  | { t: 'cooldown'; ability: 'cleave'; readyIn: number }
   | { t: 'stockpile'; stockpile: Stockpile }
   | { t: 'blueprintPlaced'; blueprint: BlueprintInstance }
   | { t: 'blueprintCompleted'; id: number }
@@ -207,7 +224,20 @@ export type ClientMessage =
   /** Mark (or unmark) harvestable blocks in a box; a single log marks its whole tree. */
   | { t: 'harvest'; min: [number, number, number]; max: [number, number, number]; mark: boolean }
   | { t: 'craft'; recipe: RecipeId; bench: [number, number, number] }
-  | { t: 'cancelOrder'; id: number };
+  | { t: 'cancelOrder'; id: number }
+  /** Melee strike: a specific raider (target) or the nearest one in front. */
+  | { t: 'attack'; target?: number }
+  | { t: 'cleave' }
+  | { t: 'bell' }
+  | { t: 'chassis'; chassis: ChassisId }
+  /** Toggle nearby Footmen following this Commander. */
+  | { t: 'rally' }
+  /** Send this Commander's Footmen (or all Footmen) to hold a point. */
+  | { t: 'rallyPoint'; x: number; y: number; z: number }
+  /** Hold E near a downed ally (field revive) or at the Town Hearth (reforge, 10 stone). */
+  | { t: 'revive'; active: boolean }
+  /** Only honoured when the server runs with HEARTHGUARD_DEBUG=1 (used by automated tests). */
+  | { t: 'debug'; cmd: 'night' | 'day' | 'damageSelf' | 'sword' | 'raiderHere' | 'freezeClock' };
 
 export type NoticeCode = 'INSUFFICIENT_RESOURCES' | 'BLUEPRINT_REJECTED' | 'BEAM_OUT_OF_RANGE' | 'TOWN';
 

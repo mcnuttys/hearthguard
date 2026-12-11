@@ -66,6 +66,8 @@ const findFlat = (p, x0, y0, z0, w, d, h, minR = 3) => hg(p, ([x0, y0, z0, w, d,
 const posOf = async (p) => { const q = (await st(p)).pos; return [Math.floor(q.x), Math.floor(q.y + 0.01), Math.floor(q.z)]; };
 
 const A = await open('Aldric');
+// Keep this long test in daylight: no goblin raids (honoured when the server runs with HEARTHGUARD_DEBUG=1).
+await A.evaluate(() => window.hearthguard.send({ t: 'debug', cmd: 'freezeClock' }));
 await waitReady(A);
 const B = await open('Bryn');
 await waitReady(B);

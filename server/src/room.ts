@@ -4,15 +4,18 @@ import {
   TERMINAL_VELOCITY, TICK_MS, TICK_RATE, UNLOAD_MARGIN, BinOp, chunkKey, chunksAround, commanderHitsSolid, commanderOverlapsCell,
   decodePose, encodeChunkUnload, encodeEntities, hashString, isDiggable, isReplaceable, parseChunkKey, toArrayBuffer, toChunk,
   BEAM_RANGE, BEAM_RATE, encodeVillagers, isRecipeId, BLOCK_COST, BLUEPRINT_PLACE_RANGE, DIG_REWARD, STARTING_STOCKPILE,
+  COMMANDER_STATS, REVIVE, Item, isChassis, type ChassisId,
   type ClientMessage, type EntityState, type NoticeCode, type PlayerInfo, type ResourceType, type ServerMessage, type Stockpile,
 } from '@hearthguard/shared';
 import { BlueprintManager, toWire, type ActiveBlueprint } from './blueprints';
+import { Defense } from './defense';
 import { Town } from './town';
 import { ServerWorld } from './world';
 
 const BLUEPRINT_MAX_HALF = 12;
 const COLORS = [0x4fc3f7, 0xffb74d, 0xba68c8, 0x81c784];
 const MAX_BUFFERED = 2 * 1024 * 1024;
+const DEBUG = process.env.HEARTHGUARD_DEBUG === '1';
 
 interface Player {
   id: number;
@@ -35,12 +38,23 @@ interface Player {
   beamTarget: number | null;
   beamAcc: number;
   lastNoticeAt: number;
+  // Phase 4 combat
+  hp: number;
+  chassis: ChassisId;
+  downed: boolean;
+  downedAt: number;
+  lastDamageAt: number;
+  nextAttackAt: number;
+  cleaveReadyAt: number;
+  reviveActive: boolean;
+  reviveProgress: number;
 }
 
 export class Room {
   readonly world: ServerWorld;
   readonly blueprints: BlueprintManager;
   readonly town: Town;
+  readonly defense: Defense;
   private readonly stockpile: Stockpile = { ...STARTING_STOCKPILE };
   private readonly players = new Map<number, Player>();
   private nextId = 1;
@@ -64,6 +78,15 @@ export class Room {
       log: (m) => this.log(`room ${this.id}: ${m}`),
     });
     this.town.found(this.spawn);
+    this.defense = new Defense({
+      town: this.town,
+      stockpile: this.stockpile,
+      commanders: () => [...this.players.values()],
+      broadcast: (m) => this.broadcast(m),
+      broadcastStockpile: () => this.broadcast({ t: 'stockpile', stockpile: { ...this.stockpile } }),
+      onDowned: (c) => { const p = this.players.get(c.id); if (p) { this.setBeam(p, null); p.state = CommanderState.Downed; p.reviveActive = false; } },
+      log: (m) => this.log(`room ${this.id}: ${m}`),
+    });
   }
 
   /** Every authoritative block change goes through here: world, clients, nav graph, harvest marks, blueprints. */
@@ -119,6 +142,8 @@ export class Room {
       x: sx + (offset % 2) * 1.5, y: sy, z: sz + Math.floor(offset / 2) * 1.5, yaw: 0, state: CommanderState.Idle,
       lastPoseAt: Date.now(), sentChunks: new Set(), wantedChunks: [], streamCenter: '',
       editsThisSecond: 0, editWindowStart: Date.now(), beamTarget: null, beamAcc: 0, lastNoticeAt: 0,
+      hp: COMMANDER_STATS.maxHp, chassis: 'vanguard', downed: false, downedAt: 0, lastDamageAt: 0, nextAttackAt: 0,
+      cleaveReadyAt: 0, reviveActive: false, reviveProgress: 0,
     };
     if (commanderHitsSolid(this.world.getBlock, p)) { p.x = sx; p.z = sz; }
     this.players.set(id, p);
@@ -129,6 +154,8 @@ export class Room {
       town: this.town.townInfo(), villagers: this.town.villagerInfo(), items: this.town.itemList(),
       harvestMarks: this.town.markList(), orders: this.town.orderList(),
     });
+    this.send(p, this.defense.clockMessage());
+    if (this.defense.alert) this.send(p, { t: 'bell', alert: true, by: 'the town' });
     this.broadcast({ t: 'playerJoined', player: info(p) }, id);
     this.log(`room ${this.id}: ${name} (#${id}) joined (${this.players.size} online)`);
 
@@ -155,7 +182,7 @@ export class Room {
     const ab = toArrayBuffer(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
     if (new Uint8Array(ab)[0] !== BinOp.Pose) return;
     const pose = decodePose(ab);
-    if (!pose) return;
+    if (!pose || p.downed) return; // a downed chassis does not move
     // Validate the client-predicted pose: bounded speed and no overlap with solid voxels.
     const now = Date.now();
     const dt = Math.min(1, (now - p.lastPoseAt) / 1000);
@@ -169,7 +196,7 @@ export class Room {
     }
     p.x = pose.x; p.y = pose.y; p.z = pose.z;
     p.yaw = pose.yaw;
-    p.state = pose.state | 0;
+    p.state = (pose.state | 0) === CommanderState.Downed ? CommanderState.Idle : pose.state | 0;
     p.lastPoseAt = now;
   }
 
@@ -201,6 +228,55 @@ export class Room {
       case 'cancelOrder':
         this.town.cancelOrder(Number(msg.id));
         return;
+      case 'attack': {
+        if (this.defense.commanderAttack(p, msg.target === undefined ? undefined : Number(msg.target), Date.now())) this.setBeam(p, null);
+        return;
+      }
+      case 'cleave': {
+        const err = this.defense.cleave(p, Date.now());
+        if (err) this.notice(p, 'TOWN', err, undefined, true);
+        else if (!p.downed) this.send(p, { t: 'cooldown', ability: 'cleave', readyIn: Math.max(0, p.cleaveReadyAt - Date.now()) });
+        return;
+      }
+      case 'bell':
+        if (!p.downed) this.defense.setAlert(!this.defense.alert, p.name);
+        return;
+      case 'chassis':
+        if (!isChassis(msg.chassis) || p.chassis === msg.chassis) return;
+        p.chassis = msg.chassis;
+        this.broadcast({ t: 'chassis', id: p.id, chassis: p.chassis });
+        return;
+      case 'rally': {
+        if (p.downed) return;
+        const following = this.defense.rally(p);
+        if (following.length === 0 && ![...this.town.villagers.values()].some((v) => v.job === 2))
+          this.notice(p, 'TOWN', 'The town has no Footmen yet. Craft a Footman Sword at the workbench.');
+        this.broadcast({ t: 'rally', by: p.id, following, point: null });
+        return;
+      }
+      case 'rallyPoint': {
+        const x = Number(msg.x), y = Number(msg.y), z = Number(msg.z);
+        if (![x, y, z].every(Number.isFinite) || Math.hypot(x - p.x, z - p.z) > 120) return;
+        const r = this.defense.rallyPoint(p, x, y, z);
+        if (typeof r === 'string') return this.notice(p, 'TOWN', r);
+        this.broadcast({ t: 'rally', by: p.id, following: r.ids, point: r.point });
+        return;
+      }
+      case 'revive':
+        p.reviveActive = !!msg.active && !p.downed;
+        if (!p.reviveActive) p.reviveProgress = 0;
+        return;
+      case 'debug': {
+        if (!DEBUG) return;
+        const now = Date.now();
+        if (msg.cmd === 'night') this.defense.setTime(0.6199);
+        else if (msg.cmd === 'day') this.defense.setTime(0.9999);
+        else if (msg.cmd === 'damageSelf') this.defense.damageCommander(p, 40, now);
+        else if (msg.cmd === 'freezeClock') this.defense.frozen = true;
+        else if (msg.cmd === 'raiderHere') this.defense.spawnRaiderNear(p.x, p.y, p.z);
+        else if (msg.cmd === 'sword') { const h = this.town.hearth; this.town.dropItem(Item.FOOTMAN_SWORD, h[0] + 1.5, h[1], h[2] + 0.5, true); }
+        return;
+      }
       case 'cancelBlueprint': {
         const bp = this.blueprints.get(Number(msg.id));
         if (!bp || !this.withinBeamRange(p, bp)) return;
@@ -354,9 +430,17 @@ export class Room {
 
   private update(): void {
     this.tick++;
-    const entities: EntityState[] = [...this.players.values()].map((p) => ({ id: p.id, x: p.x, y: p.y, z: p.z, yaw: p.yaw, state: p.state }));
-    const frame = encodeEntities(this.tick, entities);
+    const now = Date.now();
+    const dt = 1 / TICK_RATE;
     for (const p of this.players.values()) this.updateBeam(p);
+    if (this.players.size > 0) {
+      this.defense.update(dt, now);
+      this.updateRevives(dt, now);
+    }
+    const entities: EntityState[] = [...this.players.values()].map((p) => ({
+      id: p.id, x: p.x, y: p.y, z: p.z, yaw: p.yaw, state: p.downed ? CommanderState.Downed : p.state, hp: p.hp / COMMANDER_STATS.maxHp,
+    }));
+    const frame = encodeEntities(this.tick, entities);
     // Active simulation bubble: the town only ticks while Commanders are present.
     let villagerFrame: Uint8Array | null = null;
     if (this.players.size > 0) {
@@ -369,6 +453,57 @@ export class Room {
       p.ws.send(frame);
       if (villagerFrame) p.ws.send(villagerFrame);
     }
+  }
+
+  /** Hold-E revives (field or hearth reforge) and the solo / everyone-down hearth fallback. */
+  private updateRevives(dt: number, now: number): void {
+    const all = [...this.players.values()];
+    const downed = all.filter((p) => p.downed);
+    if (downed.length === 0) { for (const p of all) p.reviveProgress = 0; return; }
+    const h = this.town.hearth;
+    for (const p of all) {
+      if (p.downed || !p.reviveActive) continue;
+      let field = downed.find((d) => Math.hypot(d.x - p.x, d.z - p.z) <= REVIVE.fieldRange && Math.abs(d.y - p.y) < 2.5);
+      const atHearth = Math.hypot(h[0] + 0.5 - p.x, h[2] + 0.5 - p.z) <= REVIVE.hearthRange && Math.abs(h[1] - p.y) < 3;
+      if (!field && !atHearth) { p.reviveProgress = 0; continue; }
+      if (!field && this.stockpile.stone < REVIVE.hearthStoneCost) {
+        this.notice(p, 'INSUFFICIENT_RESOURCES', `Reforging at the Hearth costs ${REVIVE.hearthStoneCost} stone.`, 'stone', true);
+        p.reviveProgress = 0;
+        continue;
+      }
+      p.reviveProgress += dt;
+      if (p.reviveProgress < REVIVE.seconds) continue;
+      p.reviveProgress = 0;
+      const target = field ?? downed.reduce((a, b) => (a.downedAt <= b.downedAt ? a : b));
+      if (!field) { this.stockpile.stone -= REVIVE.hearthStoneCost; this.broadcast({ t: 'stockpile', stockpile: { ...this.stockpile } }); }
+      this.revive(target, p.name, !field);
+      return;
+    }
+    // Solo play, or the whole party down: the Hearth recharges them on its own.
+    const alone = all.length === 1 || downed.length === all.length;
+    if (!alone) return;
+    for (const d of downed) if (now - d.downedAt >= REVIVE.soloSeconds * 1000) this.revive(d, 'the Town Hearth', true);
+  }
+
+  private revive(p: Player, by: string, atHearth: boolean): void {
+    p.downed = false;
+    p.hp = Math.round(COMMANDER_STATS.maxHp * REVIVE.reviveHpFraction);
+    p.lastDamageAt = Date.now();
+    p.state = CommanderState.Idle;
+    if (atHearth) {
+      const [hx, hy, hz] = this.town.hearth;
+      for (const [dx, dz] of [[1, 1], [-1, 1], [1, -1], [-1, -1], [2, 0], [0, 2], [-2, 0], [0, -2]]) {
+        const pose = { x: hx + dx! + 0.5, y: hy, z: hz + dz! + 0.5 };
+        for (let dy = 0; dy < 4; dy++) {
+          if (!commanderHitsSolid(this.world.getBlock, { ...pose, y: hy + dy })) { p.x = pose.x; p.y = hy + dy; p.z = pose.z; break; }
+        }
+        if (!commanderHitsSolid(this.world.getBlock, p)) break;
+      }
+      this.send(p, { t: 'correct', x: p.x, y: p.y, z: p.z });
+    }
+    p.lastPoseAt = Date.now();
+    this.broadcast({ t: 'revived', id: p.id, name: p.name, by, x: p.x, y: p.y, z: p.z, hearth: atHearth });
+    this.log(`room ${this.id}: ${p.name} revived by ${by}${atHearth ? ' at the hearth' : ''}`);
   }
 
   /** Send missing chunks near the Commander (nearest first) and unload ones that left the radius. */
@@ -410,4 +545,4 @@ export class Room {
   }
 }
 
-const info = (p: Player): PlayerInfo => ({ id: p.id, name: p.name, color: p.color });
+const info = (p: Player): PlayerInfo => ({ id: p.id, name: p.name, color: p.color, chassis: p.chassis });

@@ -51,6 +51,11 @@ export class FollowCamera {
   yaw = Math.PI; // orbit angle around the Commander
   pitch = 0.45; // radians above horizontal
   distance = 8;
+  /** Strategic zoom 0 (over the shoulder) .. 1 (high top-down tactical view), eased toward zoomTarget. */
+  zoom = 0;
+  zoomTarget = 0;
+  /** Extra pull-back distance this frame (for fog and tactical scaling). */
+  extra = 0;
   private readonly smoothed = new THREE.Vector3();
   private initialised = false;
 
@@ -61,14 +66,33 @@ export class FollowCamera {
     this.pitch = Math.min(1.25, Math.max(-0.35, this.pitch + dy * 0.0028));
   }
 
+  zoomBy(delta: number): void {
+    this.zoomTarget = Math.min(1, Math.max(0, this.zoomTarget + delta));
+  }
+
+  /** 0..1: how far into the tactical (strategic map) view the camera is. */
+  get tactical(): number {
+    const t = Math.min(1, Math.max(0, (this.zoom - 0.4) / 0.2));
+    return t * t * (3 - 2 * t);
+  }
+
   update(dt: number, target: THREE.Vector3, get: BlockGetter): void {
+    this.zoom += (this.zoomTarget - this.zoom) * (1 - Math.exp(-7 * dt));
+    if (Math.abs(this.zoom - this.zoomTarget) < 1e-4) this.zoom = this.zoomTarget;
     const focus = new THREE.Vector3(target.x, target.y + PLAYER_EYE + 0.25, target.z);
     if (!this.initialised) { this.smoothed.copy(focus); this.initialised = true; }
     this.smoothed.lerp(focus, 1 - Math.exp(-16 * dt));
-    const dir = new THREE.Vector3(Math.sin(this.yaw) * Math.cos(this.pitch), Math.sin(this.pitch), Math.cos(this.yaw) * Math.cos(this.pitch));
-    let dist = this.distance;
-    const hit = raycastVoxels(get, this.smoothed.x, this.smoothed.y, this.smoothed.z, dir.x, dir.y, dir.z, dist, cameraBlocks);
-    if (hit) dist = Math.max(0.6, hit.distance - 0.3);
+    // Pull back and tip toward straight down as the zoom rises; one continuous move, no cuts.
+    const z = this.zoom;
+    this.extra = (64 - this.distance) * Math.pow(z, 1.4);
+    const tip = Math.min(1, Math.max(0, (z - 0.05) / 0.6));
+    const pitch = this.pitch + (1.4 - this.pitch) * (tip * tip * (3 - 2 * tip));
+    const dir = new THREE.Vector3(Math.sin(this.yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(this.yaw) * Math.cos(pitch));
+    let dist = this.distance + this.extra;
+    if (z < 0.3) {
+      const hit = raycastVoxels(get, this.smoothed.x, this.smoothed.y, this.smoothed.z, dir.x, dir.y, dir.z, dist, cameraBlocks);
+      if (hit) dist = Math.max(0.6, hit.distance - 0.3);
+    }
     this.camera.position.copy(this.smoothed).addScaledVector(dir, dist);
     this.camera.lookAt(this.smoothed);
   }

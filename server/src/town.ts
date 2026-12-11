@@ -1,6 +1,6 @@
 import {
   BLOCK_COST, Block, HARVEST_YIELD, ITEM_RESOURCE, Item, Job, RECIPES, VILLAGER_NAMES, VillagerState, cellKey,
-  commanderOverlapsCell, hash2, isTool, type CraftOrder, type ItemId, type JobId, type RecipeId, type ServerMessage,
+  VILLAGER_STATS, FOOTMAN_STATS, commanderOverlapsCell, hash2, isTool, type CraftOrder, type ItemId, type JobId, type RecipeId, type ServerMessage,
   type Stockpile, type TownInfo, type VillagerInfo, type VillagerTransform, type WorldItem,
 } from '@hearthguard/shared';
 import type { ActiveBlueprint, BlueprintManager } from './blueprints';
@@ -26,8 +26,18 @@ type Task =
   | { kind: 'harvest'; cell: Cell; phase: 'goto' | 'work' }
   | { kind: 'wander'; phase: 'walk' | 'rest' };
 
-interface Villager {
+export interface Villager {
   id: number;
+  hp: number;
+  maxHp: number;
+  nextAttack: number;
+  /** Footmen: follow a Commander, or hold a point. */
+  rally: { by: number } | { point: Cell } | null;
+  patrolIdx: number;
+  /** Raiders: forced target from a Vanguard taunt. */
+  taunt: { by: number; until: number } | null;
+  repathAt: number;
+  sheltered: boolean;
   name: string;
   job: JobId;
   x: number; y: number; z: number; yaw: number;
@@ -37,7 +47,7 @@ interface Villager {
   path: Cell[] | null;
   pathIdx: number;
   /** Pending path request: target + goal predicate. */
-  want: { target: Cell; goal: (x: number, y: number, z: number) => boolean } | null;
+  want: { target: Cell; goal: (x: number, y: number, z: number) => boolean; onFail?: () => void } | null;
   timer: number;
   lastProgress: number;
   lastPos: [number, number, number];
@@ -61,8 +71,11 @@ export class Town {
   hearth: Cell = [0, 0, 0];
   stockpileCells: Cell[] = [];
   readonly workbenches = new Map<string, Cell>();
-  private readonly villagers = new Map<number, Villager>();
-  private readonly items = new Map<number, WorldItem>();
+  readonly villagers = new Map<number, Villager>();
+  readonly raiders = new Map<number, Villager>();
+  /** Phase 4 hook: returns true when defense logic controls this unit this tick. */
+  control: ((v: Villager, dt: number, now: number) => boolean) | null = null;
+  readonly items = new Map<number, WorldItem>();
   readonly marks = new Set<string>();
   private orders: CraftOrder[] = [];
   private readonly claims = new Map<string, number>();
@@ -115,7 +128,9 @@ export class Town {
   }
 
   transforms(): VillagerTransform[] {
-    return [...this.villagers.values()].map((v) => ({ id: v.id, x: v.x, y: v.y, z: v.z, yaw: v.yaw, job: v.job, state: v.state, carried: v.carried }));
+    return [...this.villagers.values(), ...this.raiders.values()].map((v) => ({
+      id: v.id, x: v.x, y: v.y, z: v.z, yaw: v.yaw, job: v.job, state: v.state, carried: v.carried, hp: v.hp / v.maxHp,
+    }));
   }
 
   villagerOverlaps(x: number, y: number, z: number): boolean {
@@ -123,7 +138,7 @@ export class Town {
     return false;
   }
 
-  private spawnVillager(radius: number): Villager | null {
+  spawnVillager(radius: number): Villager | null {
     const [hx, hy, hz] = this.hearth;
     const seed = this.nextVillagerId * 7919;
     for (let attempt = 0; attempt < 40; attempt++) {
@@ -135,6 +150,7 @@ export class Town {
         const id = this.nextVillagerId++;
         const name = VILLAGER_NAMES[(id - 1) % VILLAGER_NAMES.length]! + (id > VILLAGER_NAMES.length ? ` ${Math.ceil(id / VILLAGER_NAMES.length)}` : '');
         const v: Villager = {
+          hp: VILLAGER_STATS.maxHp, maxHp: VILLAGER_STATS.maxHp, nextAttack: 0, rally: null, patrolIdx: id, taunt: null, repathAt: 0, sheltered: false,
           id, name, job: Job.WORKER, x: x + 0.5, y: hy + dy, z: z + 0.5, yaw: a, state: VillagerState.IDLE, carried: Item.NONE,
           task: null, path: null, pathIdx: 0, want: null, timer: 0, lastProgress: Date.now(), lastPos: [x, hy + dy, z],
         };
@@ -213,15 +229,17 @@ export class Town {
 
   update(dt: number): void {
     const now = Date.now();
-    for (const v of this.villagers.values()) this.updateVillager(v, dt, now);
+    for (const v of [...this.villagers.values()]) this.updateVillager(v, dt, now);
+    for (const r of [...this.raiders.values()]) this.control?.(r, dt, now);
     // Path requests are rationed per tick so a burst of failed searches can't stall the 20 Hz loop.
-    const waiting = [...this.villagers.values()].filter((v) => v.want);
+    const waiting = [...this.villagers.values(), ...this.raiders.values()].filter((v) => v.want);
     for (let i = 0; i < Math.min(PATHS_PER_TICK, waiting.length); i++) {
       const v = waiting[(this.pathCursor + i) % waiting.length]!;
       const want = v.want!;
       v.want = null;
       const { path } = findPath(this.nav, [Math.floor(v.x), Math.floor(v.y + 0.05), Math.floor(v.z)], want.target, want.goal, PATH_BUDGET);
       if (path) { v.path = path; v.pathIdx = 1; v.lastProgress = now; }
+      else if (want.onFail) want.onFail();
       else this.failTask(v, now);
     }
     this.pathCursor++;
@@ -249,6 +267,7 @@ export class Town {
       if (v.y > ground) return;
       v.y = ground;
     }
+    if (this.control?.(v, dt, now)) return;
     if (!v.task) this.decide(v, now);
     if (!v.task) return;
     if (v.want) return; // waiting for a path
@@ -263,13 +282,13 @@ export class Town {
   }
 
   /** Advance along the path. Returns true on arrival. */
-  private followPath(v: Villager, dt: number, now: number): boolean {
+  followPath(v: Villager, dt: number, now: number): boolean {
     const path = v.path!;
     if (v.pathIdx >= path.length) { v.path = null; return true; }
     const [wx, wy, wz] = path[v.pathIdx]!;
     if (!this.nav.node(wx, wy, wz)) { // world changed under us: re-plan
       v.path = null;
-      this.requestPathForTask(v);
+      if (v.task) this.requestPathForTask(v);
       return false;
     }
     const tx = wx + 0.5, tz = wz + 0.5;
@@ -290,7 +309,7 @@ export class Town {
       // Hop up steps quickly, ease down.
       v.y += dy > 0 ? Math.min(dy, step * 1.6) : dy * k;
     }
-    if (now - v.lastProgress > 6000) { v.path = null; this.failTask(v, now); return false; }
+    if (now - v.lastProgress > 6000) { v.path = null; if (v.task) this.failTask(v, now); return false; }
     return v.pathIdx >= path.length;
   }
 
@@ -312,7 +331,7 @@ export class Town {
     // 1. Promotion: an idle worker picks up an unclaimed Carpenter's Saw.
     if (v.job === Job.WORKER) {
       for (const it of this.items.values()) {
-        if (it.item === Item.CARPENTER_SAW && this.claim(`item:${it.id}`, v)) return this.start(v, { kind: 'promote', itemId: it.id });
+        if ((it.item === Item.CARPENTER_SAW || it.item === Item.FOOTMAN_SWORD) && this.claim(`item:${it.id}`, v)) return this.start(v, { kind: 'promote', itemId: it.id });
       }
     }
     // 2. Crafting: carpenters work the queue; workers may make saws while the town has no carpenter.
@@ -478,7 +497,7 @@ export class Town {
   }
 
   /** End the current task, refunding anything carried that belongs to the stockpile. */
-  private endTask(v: Villager): void {
+  endTask(v: Villager): void {
     const t = v.task;
     if (t && v.carried !== Item.NONE) {
       if (t.kind === 'build') this.refund(BLOCK_COST[t.block]);
@@ -517,9 +536,10 @@ export class Town {
         const it = this.items.get(t.itemId);
         if (!it) return this.endTask(v);
         this.removeItem(it.id);
-        v.job = Job.CARPENTER;
+        v.job = it.item === Item.FOOTMAN_SWORD ? Job.FOOTMAN : Job.CARPENTER;
+        if (v.job === Job.FOOTMAN) { v.maxHp = FOOTMAN_STATS.maxHp; v.hp = v.maxHp; }
         this.host.broadcast({ t: 'villagerPromoted', id: v.id, job: v.job, name: v.name });
-        this.host.log(`${v.name} picked up a Carpenter's Saw and became a Carpenter`);
+        this.host.log(`${v.name} picked up a ${it.item === Item.FOOTMAN_SWORD ? 'Footman Sword and became a Footman' : "Carpenter's Saw and became a Carpenter"}`);
         return this.endTask(v);
       }
       case 'haul':
@@ -687,7 +707,7 @@ export class Town {
   // ---------------------------------------------------------------- items
 
   /** Drop an item, settling it on walkable ground near (x, y, z). Returns its id. */
-  private dropItem(item: ItemId, x: number, y: number, z: number, beside = false): number | null {
+  dropItem(item: ItemId, x: number, y: number, z: number, beside = false): number | null {
     let cx = Math.floor(x), cy = Math.floor(y), cz = Math.floor(z);
     const candidates: Cell[] = [];
     const rings = beside ? [[1, 0], [0, 1], [-1, 0], [0, -1], [1, 1], [-1, 1], [1, -1], [-1, -1]] : [[0, 0], [1, 0], [0, 1], [-1, 0], [0, -1], [1, 1], [-1, -1]];
@@ -705,7 +725,7 @@ export class Town {
     return id;
   }
 
-  private removeItem(id: number): void {
+  removeItem(id: number): void {
     if (this.items.delete(id)) this.host.broadcast({ t: 'items', added: [], removed: [id] });
   }
 

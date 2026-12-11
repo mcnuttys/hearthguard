@@ -9,3 +9,4 @@ export * from './protocol';
 export * from './resources';
 export * from './blueprint';
 export * from './villager';
+export * from './combat';
