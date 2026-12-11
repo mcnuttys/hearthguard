@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { Item, JOB_NAMES, Job, TICK_MS, VillagerState, type VillagerInfo, type VillagerTransform } from '@hearthguard/shared';
 
 const INTERP_DELAY_MS = 110;
@@ -34,31 +36,47 @@ const ITEM_COLOR: Record<number, number> = {
   [Item.IRON]: 0x9a7f6a, [Item.MANA_SHARD]: 0x5fe8ff,
 };
 
-type PartName = 'legL' | 'legR' | 'body' | 'apron' | 'armL' | 'armR' | 'head' | 'brim' | 'crown' | 'cap' | 'carry' | 'saw'
-  | 'sword' | 'shield' | 'trim' | 'ears' | 'club' | 'bow' | 'hammer';
+type PartName = 'legL' | 'legR' | 'body' | 'belt' | 'apron' | 'armL' | 'armR' | 'handL' | 'handR' | 'head' | 'eyes' | 'blush' | 'hair'
+  | 'brim' | 'crown' | 'cap' | 'plume' | 'carry' | 'saw' | 'sword' | 'shield' | 'ears' | 'club' | 'bow' | 'hammer';
 interface PartDef { geo: THREE.BufferGeometry; pivot: [number, number, number]; offset: [number, number, number] }
 
+/** Soft-cornered box: the chunky, hand-carved look comes mostly from these rounded edges. */
+const rb = (w: number, h: number, d: number, r = 0.05) => new RoundedBoxGeometry(w, h, d, 2, Math.min(r, w / 2 - 0.001, h / 2 - 0.001, d / 2 - 0.001));
+const merged = (...parts: THREE.BufferGeometry[]) => mergeGeometries(parts.map((g) => (g.index ? g.toNonIndexed() : g)))!;
+
+// Big-headed, short-legged proportions (feet at y=0, facing +Z): legs 0.26, body 0.4, head 0.52.
+const ARM_Y = 0.62;
 const PARTS: Record<PartName, PartDef> = {
-  legL: { geo: new THREE.BoxGeometry(0.17, 0.45, 0.2), pivot: [-0.11, 0.45, 0], offset: [0, -0.225, 0] },
-  legR: { geo: new THREE.BoxGeometry(0.17, 0.45, 0.2), pivot: [0.11, 0.45, 0], offset: [0, -0.225, 0] },
-  body: { geo: new THREE.BoxGeometry(0.46, 0.52, 0.3), pivot: [0, 0.71, 0], offset: [0, 0, 0] },
-  apron: { geo: new THREE.BoxGeometry(0.4, 0.46, 0.04), pivot: [0, 0.66, 0.17], offset: [0, 0, 0] },
-  armL: { geo: new THREE.BoxGeometry(0.13, 0.44, 0.15), pivot: [-0.3, 0.93, 0], offset: [0, -0.2, 0] },
-  armR: { geo: new THREE.BoxGeometry(0.13, 0.44, 0.15), pivot: [0.3, 0.93, 0], offset: [0, -0.2, 0] },
-  head: { geo: new THREE.BoxGeometry(0.34, 0.34, 0.32), pivot: [0, 1.15, 0], offset: [0, 0, 0] },
-  brim: { geo: new THREE.BoxGeometry(0.5, 0.05, 0.5), pivot: [0, 1.34, 0], offset: [0, 0, 0] },
-  crown: { geo: new THREE.BoxGeometry(0.3, 0.14, 0.3), pivot: [0, 1.42, 0], offset: [0, 0, 0] },
-  cap: { geo: new THREE.BoxGeometry(0.37, 0.13, 0.37), pivot: [0, 1.36, -0.01], offset: [0, 0, 0] },
-  carry: { geo: new THREE.BoxGeometry(0.36, 0.3, 0.36), pivot: [0, 1.7, 0], offset: [0, 0, 0] },
-  saw: { geo: new THREE.BoxGeometry(0.03, 0.13, 0.46), pivot: [0.3, 0.93, 0], offset: [0, -0.42, 0.2] },
-  sword: { geo: new THREE.BoxGeometry(0.05, 0.08, 0.72), pivot: [0.3, 0.93, 0], offset: [0, -0.42, 0.3] },
-  shield: { geo: new THREE.BoxGeometry(0.06, 0.48, 0.4), pivot: [-0.3, 0.93, 0], offset: [-0.1, -0.3, 0.08] },
-  trim: { geo: new THREE.BoxGeometry(0.48, 0.07, 0.32), pivot: [0, 0.5, 0], offset: [0, 0, 0] },
-  ears: { geo: new THREE.BoxGeometry(0.62, 0.1, 0.06), pivot: [0, 1.2, -0.02], offset: [0, 0, 0] },
-  club: { geo: new THREE.BoxGeometry(0.1, 0.1, 0.55), pivot: [0.3, 0.93, 0], offset: [0, -0.42, 0.24] },
-  bow: { geo: new THREE.BoxGeometry(0.05, 0.85, 0.08), pivot: [-0.3, 0.93, 0], offset: [-0.02, -0.4, 0.14] },
-  hammer: { geo: new THREE.BoxGeometry(0.2, 0.16, 0.16), pivot: [0.3, 0.93, 0], offset: [0, -0.42, 0.44] },
+  legL: { geo: rb(0.17, 0.27, 0.19, 0.05), pivot: [-0.105, 0.27, 0], offset: [0, -0.135, 0] },
+  legR: { geo: rb(0.17, 0.27, 0.19, 0.05), pivot: [0.105, 0.27, 0], offset: [0, -0.135, 0] },
+  body: { geo: rb(0.46, 0.42, 0.34, 0.08), pivot: [0, 0.46, 0], offset: [0, 0, 0] },
+  belt: { geo: rb(0.48, 0.07, 0.36, 0.03), pivot: [0, 0.32, 0], offset: [0, 0, 0] },
+  apron: { geo: rb(0.36, 0.34, 0.05, 0.02), pivot: [0, 0.43, 0.17], offset: [0, 0, 0] },
+  armL: { geo: rb(0.12, 0.28, 0.14, 0.05), pivot: [-0.3, ARM_Y, 0], offset: [0, -0.12, 0] },
+  armR: { geo: rb(0.12, 0.28, 0.14, 0.05), pivot: [0.3, ARM_Y, 0], offset: [0, -0.12, 0] },
+  handL: { geo: rb(0.12, 0.1, 0.13, 0.045), pivot: [-0.3, ARM_Y, 0], offset: [0, -0.3, 0] },
+  handR: { geo: rb(0.12, 0.1, 0.13, 0.045), pivot: [0.3, ARM_Y, 0], offset: [0, -0.3, 0] },
+  head: { geo: rb(0.58, 0.52, 0.52, 0.12), pivot: [0, 0.93, 0], offset: [0, 0, 0] },
+  eyes: { geo: merged(rb(0.07, 0.11, 0.03, 0.015).translate(-0.12, 0, 0), rb(0.07, 0.11, 0.03, 0.015).translate(0.12, 0, 0)), pivot: [0, 0.95, 0.257], offset: [0, 0, 0] },
+  blush: { geo: merged(new THREE.BoxGeometry(0.09, 0.04, 0.02).translate(-0.19, 0, 0), new THREE.BoxGeometry(0.09, 0.04, 0.02).translate(0.19, 0, 0)), pivot: [0, 0.86, 0.255], offset: [0, 0, 0] },
+  hair: {
+    geo: merged(rb(0.62, 0.15, 0.56, 0.06).translate(0, 1.18, -0.01), rb(0.61, 0.36, 0.13, 0.05).translate(0, 1.02, -0.22), rb(0.6, 0.09, 0.1, 0.04).translate(0, 1.13, 0.235)),
+    pivot: [0, 0, 0], offset: [0, 0, 0],
+  },
+  brim: { geo: rb(0.84, 0.05, 0.8, 0.025), pivot: [0, 1.22, 0], offset: [0, 0, 0] },
+  crown: { geo: rb(0.48, 0.2, 0.46, 0.06), pivot: [0, 1.33, 0], offset: [0, 0, 0] },
+  cap: { geo: rb(0.64, 0.2, 0.6, 0.09), pivot: [0, 1.2, -0.01], offset: [0, 0, 0] },
+  plume: { geo: rb(0.07, 0.22, 0.34, 0.03), pivot: [0, 1.36, -0.04], offset: [0, 0, 0] },
+  carry: { geo: rb(0.36, 0.3, 0.36, 0.05), pivot: [0, 1.62, 0], offset: [0, 0, 0] },
+  saw: { geo: merged(new THREE.BoxGeometry(0.03, 0.12, 0.36).translate(0, 0, 0.24), rb(0.06, 0.1, 0.1, 0.02)), pivot: [0.3, ARM_Y, 0], offset: [0, -0.3, 0.02] },
+  sword: { geo: merged(rb(0.05, 0.08, 0.5, 0.02).translate(0, 0, 0.3), new THREE.BoxGeometry(0.2, 0.05, 0.05).translate(0, 0, 0.06)), pivot: [0.3, ARM_Y, 0], offset: [0, -0.3, 0] },
+  shield: { geo: rb(0.07, 0.44, 0.38, 0.04), pivot: [-0.3, ARM_Y, 0], offset: [-0.09, -0.24, 0.06] },
+  ears: { geo: merged(rb(0.24, 0.09, 0.06, 0.02).translate(-0.37, 0.04, 0), rb(0.24, 0.09, 0.06, 0.02).translate(0.37, 0.04, 0)), pivot: [0, 0.97, -0.02], offset: [0, 0, 0] },
+  club: { geo: merged(rb(0.06, 0.06, 0.3, 0.02).translate(0, 0, 0.12), rb(0.13, 0.13, 0.2, 0.05).translate(0, 0, 0.34)), pivot: [0.3, ARM_Y, 0], offset: [0, -0.3, 0] },
+  bow: { geo: rb(0.05, 0.72, 0.07, 0.02), pivot: [-0.3, ARM_Y, 0], offset: [-0.02, -0.3, 0.12] },
+  hammer: { geo: merged(rb(0.045, 0.045, 0.34, 0.015).translate(0, 0, 0.16), rb(0.18, 0.13, 0.13, 0.03).translate(0, 0, 0.34)), pivot: [0.3, ARM_Y, 0], offset: [0, -0.3, 0] },
 };
+const HAIR = [0x5a3a22, 0x2e2018, 0xc8913f, 0xa0522d, 0x8f8a84, 0xe0c070, 0x6b3a1f];
 
 /** Villagers drawn with one InstancedMesh per body part; job-coloured tunics, hats and props. */
 export class VillagerRenderer {
@@ -167,7 +185,7 @@ export class VillagerRenderer {
       v.phase += dt * (v.speed > 0.3 ? v.speed * 2.6 : 0);
       this.writeInstance(i++, v, time);
       if (v.label) {
-        v.label.position.set(nx, ny + 2.05, nz);
+        v.label.position.set(nx, ny + 1.95, nz);
         v.label.visible = camera.position.distanceTo(v.pos) < 16;
       }
     }
@@ -183,6 +201,8 @@ export class VillagerRenderer {
     this.root.makeRotationY(v.yaw).setPosition(v.pos);
     if (goblin) this.root.multiply(this.tmp.makeScale(0.82, 0.82, 0.82));
     const walk = v.speed > 0.3 ? Math.sin(v.phase) * 0.6 : 0;
+    // A little bounce in every step.
+    if (walk !== 0) this.root.multiply(this.tmp.makeTranslation(0, Math.abs(Math.sin(v.phase)) * 0.05, 0));
     const working = v.state === VillagerState.HARVESTING || v.state === VillagerState.BUILDING || v.state === VillagerState.CRAFTING;
     const fighting = v.state === VillagerState.FIGHTING;
     const chop = working ? -1.2 + Math.sin(time * 0.012 + v.info.id) * 0.9 : fighting ? -1.4 + Math.sin(time * 0.016 + v.info.id) * 1.1 : 0;
@@ -196,25 +216,30 @@ export class VillagerRenderer {
     const worker = v.job === Job.WORKER;
     const cower = v.state === VillagerState.SHELTERING ? 0.5 : 0;
     const armR = carrying ? -2.6 : working || fighting ? chop : walk * 0.8;
+    const armL = carrying ? -2.6 : footman ? -0.6 - (fighting ? 0.4 : 0) : -walk * 0.8 - cower;
     const swing: Record<PartName, number> = {
-      legL: walk, legR: -walk, armL: carrying ? -2.6 : footman ? -0.6 - (fighting ? 0.4 : 0) : -walk * 0.8 - cower, armR,
-      body: cower * 0.3, apron: 0, head: 0, brim: 0, crown: 0, cap: 0, carry: 0, saw: armR, sword: armR, club: armR, shield: -0.6 - (fighting ? 0.4 : 0),
-      trim: 0, ears: 0, bow: archer ? -1.3 - (fighting ? 0.3 : 0) : 0, hammer: armR,
+      legL: walk, legR: -walk, armL, armR, handL: armL, handR: armR,
+      body: cower * 0.3, belt: 0, apron: 0, head: 0, eyes: 0, blush: 0, hair: 0, brim: 0, crown: 0, cap: 0, plume: 0, carry: 0,
+      saw: armR, sword: armR, club: armR, shield: -0.6 - (fighting ? 0.4 : 0), ears: 0, bow: archer ? -1.3 - (fighting ? 0.3 : 0) : 0, hammer: armR,
     };
     const visible: Record<PartName, boolean> = {
-      legL: true, legR: true, body: true, armL: true, armR: true, head: true,
-      apron: carpenter || crafter, cap: carpenter || footman || crafter, saw: carpenter && !carrying, brim: worker || archer, crown: worker, carry: carrying,
-      sword: footman && !carrying, shield: footman && !carrying, trim: footman || v.job === Job.RUNESMITH, ears: goblin, club: goblin || (crafter && !carrying),
-      bow: archer, hammer: crafter && !carrying,
+      legL: true, legR: true, body: true, armL: true, armR: true, handL: true, handR: true, head: true, eyes: true, belt: true,
+      blush: !goblin, hair: !goblin && !(footman || crafter) , apron: carpenter || crafter || worker,
+      cap: carpenter || footman || crafter, plume: knight, saw: carpenter && !carrying, brim: worker || archer, crown: worker || archer, carry: carrying,
+      sword: footman && !carrying, shield: footman && !carrying, ears: goblin, club: goblin || (crafter && !carrying && v.job === Job.MASON),
+      bow: archer, hammer: crafter && !carrying && v.job === Job.RUNESMITH,
     };
     const skin = goblin ? GOBLIN_SKIN : SKIN[v.info.id % SKIN.length]!;
     const tunic = TUNIC[v.job] ?? 0x8b6d3f;
     const colors: Record<PartName, number> = {
-      legL: goblin ? 0x3e3222 : 0x5a4632, legR: goblin ? 0x3e3222 : 0x5a4632, body: tunic, armL: goblin ? skin : tunic, armR: goblin ? skin : tunic,
-      head: skin, apron: v.job === Job.RUNESMITH ? 0x2e2238 : 0x6b4226,
-      cap: knight ? 0xe1e6ec : footman ? 0x9aa3ad : v.job === Job.MASON ? 0x6b6e73 : v.job === Job.RUNESMITH ? 0x2e2238 : 0x9c3b2e, brim: 0xd8b45a, crown: 0xcaa24c, carry: ITEM_COLOR[v.carried] ?? 0xffffff,
-      saw: 0xc9ccd6, sword: 0xdfe4ec, shield: knight ? 0x9aa6b4 : 0x8a5a2e, trim: v.job === Job.RUNESMITH ? 0x7ff6ff : 0xb9c0c9, ears: skin,
-      club: goblin ? 0x5e3b1e : 0x5e3b1e, bow: 0x7a5230, hammer: v.job === Job.RUNESMITH ? 0x6fe0ff : 0x7d8590,
+      legL: goblin ? 0x3e3222 : 0x4e3a2a, legR: goblin ? 0x3e3222 : 0x4e3a2a, body: tunic, armL: goblin ? skin : tunic, armR: goblin ? skin : tunic,
+      handL: skin, handR: skin, head: skin, eyes: goblin ? 0xffd040 : 0x2a1c14, blush: 0xf08a7a, hair: HAIR[(v.info.id * 7) % HAIR.length]!,
+      belt: goblin ? 0x2a2016 : v.job === Job.RUNESMITH ? 0x7ff6ff : footman ? 0xb9c0c9 : 0x5a3a20,
+      apron: v.job === Job.RUNESMITH ? 0x2e2238 : worker ? 0xd8c8a0 : 0x6b4226,
+      cap: knight ? 0xe1e6ec : footman ? 0x9aa3ad : v.job === Job.MASON ? 0x6b6e73 : v.job === Job.RUNESMITH ? 0x2e2238 : 0xb8432f, plume: 0xc8322a,
+      brim: archer ? 0x4e7a3a : 0xe0c070, crown: archer ? 0x3d6b3a : 0xd2b05a, carry: ITEM_COLOR[v.carried] ?? 0xffffff,
+      saw: 0xc9ccd6, sword: 0xdfe4ec, shield: knight ? 0x9aa6b4 : 0x8a5a2e, ears: skin,
+      club: 0x5e3b1e, bow: 0x7a5230, hammer: v.job === Job.RUNESMITH ? 0x6fe0ff : 0x7d8590,
     };
     for (const name of Object.keys(PARTS) as PartName[]) {
       const def = PARTS[name];
@@ -259,7 +284,7 @@ function makeLabel(name: string, job: number): THREE.Sprite {
   ctx.fillText(text, 128, 33);
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true }));
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true, toneMapped: false }));
   s.scale.set(1.6, 0.4, 1);
   s.renderOrder = 10;
   return s;

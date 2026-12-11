@@ -1,21 +1,28 @@
 import * as THREE from 'three';
+import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { CHASSIS_INFO, type ChassisId } from '@hearthguard/shared';
+import { glowSprite } from './glow';
 
-/** Shared geometries/materials so every Commander re-uses the same GPU buffers. */
-const box = (w: number, h: number, d: number) => new THREE.BoxGeometry(w, h, d);
+/** Shared geometries/materials so every Commander re-uses the same GPU buffers. Rounded edges read as carved stone. */
+const rb = (w: number, h: number, d: number, r: number) => new RoundedBoxGeometry(w, h, d, 2, r);
 const GEO = {
-  leg: box(0.26, 0.7, 0.3).translate(0, -0.35, 0),
-  arm: box(0.2, 0.62, 0.22).translate(0, -0.31, 0),
-  torso: box(0.72, 0.62, 0.46),
-  pad: box(0.3, 0.16, 0.36),
-  head: box(0.44, 0.36, 0.42),
-  visor: box(0.32, 0.07, 0.02),
-  rune: box(0.18, 0.18, 0.02),
-  crest: box(0.08, 0.14, 0.3),
+  leg: rb(0.32, 0.64, 0.36, 0.09).translate(0, -0.32, 0),
+  foot: rb(0.36, 0.14, 0.44, 0.05).translate(0, -0.6, 0.04),
+  arm: rb(0.24, 0.56, 0.26, 0.08).translate(0, -0.28, 0),
+  fist: rb(0.32, 0.28, 0.32, 0.09).translate(0, -0.64, 0.02),
+  torso: rb(0.86, 0.68, 0.58, 0.16),
+  pad: rb(0.38, 0.2, 0.44, 0.08),
+  head: rb(0.64, 0.52, 0.56, 0.15),
+  eye: rb(0.12, 0.09, 0.03, 0.02),
+  rune: rb(0.2, 0.2, 0.03, 0.03),
+  crest: rb(0.1, 0.16, 0.36, 0.04),
+  moss: rb(0.42, 0.08, 0.36, 0.04),
+  mossSmall: rb(0.2, 0.06, 0.22, 0.03),
 };
-const STONE = new THREE.MeshLambertMaterial({ color: 0x8d8378 });
-const STONE_DARK = new THREE.MeshLambertMaterial({ color: 0x6c645b });
-const RUNE = new THREE.MeshLambertMaterial({ color: 0x7ff6ff, emissive: 0x3fd8ff, emissiveIntensity: 1.4 });
+const STONE = new THREE.MeshLambertMaterial({ color: 0x9c9083 });
+const STONE_DARK = new THREE.MeshLambertMaterial({ color: 0x766a5e });
+const MOSS = new THREE.MeshLambertMaterial({ color: 0x6f9e3e });
+const RUNE = new THREE.MeshLambertMaterial({ color: 0x7ff6ff, emissive: 0x3fd8ff, emissiveIntensity: 1.6 });
 
 export interface CommanderMesh {
   root: THREE.Group;
@@ -30,11 +37,16 @@ export interface CommanderMesh {
   /** Smoothed 0..1 how far the chassis has toppled. */
   topple: number;
   rune: THREE.MeshLambertMaterial;
+  /** Halo sprite over the rune eyes (tinted to the chassis rune colour). */
+  halo: THREE.Sprite;
   kit: THREE.Group;
   chassis: ChassisId | null;
 }
 
-/** A small Rune-Construct Commander: stone golem body, team-coloured pauldrons, glowing rune visor. Origin at feet, facing +Z. */
+/**
+ * A chunky Rune-Construct Commander: big carved-stone head with two glowing rune eyes, barrel torso, stubby legs,
+ * moss growing on the crown and shoulders, team-coloured pauldrons and crest. Origin at feet, facing +Z.
+ */
 export function createCommanderMesh(color: number, name?: string): CommanderMesh {
   const accent = new THREE.MeshLambertMaterial({ color });
   const root = new THREE.Group();
@@ -42,29 +54,40 @@ export function createCommanderMesh(color: number, name?: string): CommanderMesh
     const m = new THREE.Mesh(geo, mat);
     m.position.set(x, y, z);
     m.castShadow = true;
+    m.receiveShadow = true;
     parent.add(m);
     return m;
   };
-  const legL = new THREE.Group(); legL.position.set(-0.17, 0.7, 0); root.add(legL);
-  const legR = new THREE.Group(); legR.position.set(0.17, 0.7, 0); root.add(legR);
+  const legL = new THREE.Group(); legL.position.set(-0.19, 0.64, 0); root.add(legL);
+  const legR = new THREE.Group(); legR.position.set(0.19, 0.64, 0); root.add(legR);
   part(GEO.leg, STONE_DARK, 0, 0, 0, legL);
   part(GEO.leg, STONE_DARK, 0, 0, 0, legR);
-  part(GEO.torso, STONE, 0, 1.01, 0);
+  part(GEO.foot, STONE, 0, 0, 0, legL);
+  part(GEO.foot, STONE, 0, 0, 0, legR);
+  part(GEO.torso, STONE, 0, 0.98, 0);
   const rune = RUNE.clone();
-  part(GEO.rune, rune, 0, 1.06, 0.24);
-  const armL = new THREE.Group(); armL.position.set(-0.47, 1.28, 0); root.add(armL);
-  const armR = new THREE.Group(); armR.position.set(0.47, 1.28, 0); root.add(armR);
+  part(GEO.rune, rune, 0, 1.0, 0.29);
+  const armL = new THREE.Group(); armL.position.set(-0.55, 1.24, 0); root.add(armL);
+  const armR = new THREE.Group(); armR.position.set(0.55, 1.24, 0); root.add(armR);
   part(GEO.arm, STONE, 0, 0, 0, armL);
   part(GEO.arm, STONE, 0, 0, 0, armR);
-  part(GEO.pad, accent, -0.47, 1.33, 0);
-  part(GEO.pad, accent, 0.47, 1.33, 0);
-  part(GEO.head, STONE, 0, 1.52, 0.02);
-  part(GEO.visor, rune, 0, 1.55, 0.24);
-  part(GEO.crest, accent, 0, 1.76, 0);
+  part(GEO.fist, STONE_DARK, 0, 0, 0, armL);
+  part(GEO.fist, STONE_DARK, 0, 0, 0, armR);
+  part(GEO.pad, accent, -0.53, 1.33, 0);
+  part(GEO.pad, accent, 0.53, 1.33, 0);
+  part(GEO.mossSmall, MOSS, -0.55, 1.45, -0.05);
+  part(GEO.head, STONE, 0, 1.6, 0.02);
+  part(GEO.eye, rune, -0.14, 1.63, 0.3);
+  part(GEO.eye, rune, 0.14, 1.63, 0.3);
+  part(GEO.moss, MOSS, 0.05, 1.88, -0.03);
+  part(GEO.crest, accent, 0, 1.98, -0.02);
+  const halo = glowSprite(0x7ff6ff, 0.9, 0.55);
+  halo.position.set(0, 1.63, 0.36);
+  root.add(halo);
   if (name) root.add(makeNameTag(name, color));
   const kit = new THREE.Group();
   root.add(kit);
-  const mesh: CommanderMesh = { root, legL, legR, armL, armR, phase: 0, attackT: 0, downed: false, topple: 0, rune, kit, chassis: null };
+  const mesh: CommanderMesh = { root, legL, legR, armL, armR, phase: 0, attackT: 0, downed: false, topple: 0, rune, halo, kit, chassis: null };
   setChassis(mesh, 'vanguard');
   return mesh;
 }
@@ -88,8 +111,9 @@ export function setChassis(c: CommanderMesh, chassis: ChassisId): void {
   const col = CHASSIS_INFO[chassis].rune;
   c.rune.color.setHex(col);
   c.rune.emissive.setHex(col);
+  (c.halo.material as THREE.SpriteMaterial).color.setHex(col);
   const add = (parent: THREE.Object3D, w: number, h: number, d: number, mat: THREE.Material, x: number, y: number, z: number, rx = 0, rz = 0) => {
-    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+    const m = new THREE.Mesh(new RoundedBoxGeometry(w, h, d, 2, Math.min(0.04, w / 2 - 0.001, h / 2 - 0.001, d / 2 - 0.001)), mat);
     m.position.set(x, y, z);
     m.rotation.set(rx, 0, rz);
     m.castShadow = true;
@@ -157,9 +181,9 @@ function makeNameTag(text: string, color: number): THREE.Sprite {
   ctx.fillText(text, 128, 33);
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true }));
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true, toneMapped: false }));
   sprite.scale.set(2, 0.5, 1);
-  sprite.position.y = 2.3;
+  sprite.position.y = 2.45;
   sprite.renderOrder = 10;
   return sprite;
 }

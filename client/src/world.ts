@@ -3,6 +3,7 @@ import {
   Block, CHUNK_SIZE, CHUNK_VOLUME, WORLD_CHUNKS_Y, chunkKey, toChunk, toLocal, voxelIndex,
 } from '@hearthguard/shared';
 import { UNKNOWN, buildChunkMesh } from './mesher';
+import { createTerrainMaterial } from './terrainMaterial';
 
 interface ClientChunk {
   cx: number;
@@ -20,7 +21,7 @@ export class ClientWorld {
   private readonly chunks = new Map<string, ClientChunk>();
   private readonly dirty = new Set<ClientChunk>();
   readonly group = new THREE.Group();
-  readonly terrainMaterial = new THREE.MeshLambertMaterial({ vertexColors: true });
+  readonly terrainMaterial = createTerrainMaterial();
   /** Unlit: mana veins glow in the dark. */
   readonly glowMaterial = new THREE.MeshBasicMaterial({ vertexColors: true });
   readonly waterMaterial = new THREE.MeshLambertMaterial({
@@ -119,7 +120,7 @@ export class ClientWorld {
     c.dirty = false;
     if (!this.chunks.has(chunkKey(c.cx, c.cy, c.cz))) return;
     this.fillPadded(c);
-    const { opaque, water, glow } = buildChunkMesh(this.padded);
+    const { opaque, water, glow } = buildChunkMesh(this.padded, c.cx * CHUNK_SIZE, c.cy * CHUNK_SIZE, c.cz * CHUNK_SIZE);
     this.disposeMeshes(c);
     const ox = c.cx * CHUNK_SIZE, oy = c.cy * CHUNK_SIZE, oz = c.cz * CHUNK_SIZE;
     if (opaque) {

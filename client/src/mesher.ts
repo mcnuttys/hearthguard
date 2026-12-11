@@ -42,7 +42,7 @@ const FACES: FaceDef[] = (() => {
   return defs;
 })();
 
-const AO_LEVELS = [0.45, 0.65, 0.82, 1.0];
+const AO_LEVELS = [0.42, 0.62, 0.8, 1.0];
 const WATER_TOP = 0.86;
 
 /** Linear-space RGB for each block face (sRGB hex converted once). */
@@ -57,10 +57,23 @@ for (const [id, b] of Object.entries(BLOCKS)) {
 
 const occludes = (id: number) => id !== UNKNOWN && isOpaque(id);
 
+/** Per-face flags packed into the `fx.x` attribute and decoded by the terrain shader. */
+export const FX_GRASS_SIDE = 16;
+/** Faces drawn flat (decorations, gate bars): no bevel, no grain. */
+export const FX_FLAT = 32;
+const FX_PLANK = 64, FX_BRICK = 128, FX_BARK = 256;
+const PATTERN: Record<number, number> = {
+  [Block.PLANKS]: FX_PLANK, [Block.WORKBENCH]: FX_PLANK, [Block.STOCKPILE]: FX_PLANK,
+  [Block.COBBLE]: FX_BRICK, [Block.REINFORCED]: FX_BRICK, [Block.HEARTH]: FX_BRICK, [Block.MASON_BENCH]: FX_BRICK,
+  [Block.LOG]: FX_BARK,
+};
+
 class Buffers {
   pos: number[] = [];
   nor: number[] = [];
   col: number[] = [];
+  /** (edge/flag mask, ambient occlusion, per-voxel tint) per vertex. */
+  fx: number[] = [];
   idx: number[] = [];
   toGeometry(): THREE.BufferGeometry | null {
     if (this.idx.length === 0) return null;
@@ -68,17 +81,60 @@ class Buffers {
     g.setAttribute('position', new THREE.Float32BufferAttribute(this.pos, 3));
     g.setAttribute('normal', new THREE.Float32BufferAttribute(this.nor, 3));
     g.setAttribute('color', new THREE.Float32BufferAttribute(this.col, 3));
+    if (this.fx.length) g.setAttribute('fx', new THREE.Float32BufferAttribute(this.fx, 3));
     g.setIndex(this.pos.length / 3 > 65535 ? new THREE.Uint32BufferAttribute(this.idx, 1) : new THREE.Uint16BufferAttribute(this.idx, 1));
     g.computeBoundingSphere();
     return g;
   }
 }
 
+/** Smooth 2D value noise in [0,1) for broad colour patches (meadows, autumn groves). */
+function patch(seed: number, x: number, z: number, scale: number): number {
+  const fx = x / scale, fz = z / scale;
+  const x0 = Math.floor(fx), z0 = Math.floor(fz);
+  let tx = fx - x0, tz = fz - z0;
+  tx = tx * tx * (3 - 2 * tx); tz = tz * tz * (3 - 2 * tz);
+  const a = hash2(seed, x0, z0), b = hash2(seed, x0 + 1, z0), c = hash2(seed, x0, z0 + 1), d = hash2(seed, x0 + 1, z0 + 1);
+  return (a + (b - a) * tx) * (1 - tz) + (c + (d - c) * tx) * tz;
+}
+
+const mix3 = (a: number[], b: number[], t: number): number[] => [a[0]! + (b[0]! - a[0]!) * t, a[1]! + (b[1]! - a[1]!) * t, a[2]! + (b[2]! - a[2]!) * t];
+const GRASS_DRY = linear(0xa2b44c);
+const GRASS_LUSH = linear(0x3f8a34);
+const LEAF_GOLD = linear(0xe0a23a);
+const LEAF_RUST = linear(0xc8642e);
+const LEAF_LIGHT = linear(0x7fb84a);
+const TUFT = linear(0x9cc858);
+const TUFT_DRY = linear(0xd6d070);
+const FLOWERS = [0xfff4e0, 0xffd34d, 0xf49ac1, 0xb9a2ff, 0xff7a5c].map(linear);
+const STEM = linear(0x4f8a34);
+const PEBBLE = linear(0x9c968c);
+
 /**
- * Face-culled mesher with per-vertex ambient occlusion and a subtle per-voxel colour jitter.
- * Input: 18^3 padded voxel array (chunk + 1-voxel border). Output: opaque and water geometries in chunk-local space.
+ * Per-voxel base colour: block palette with broad, low-frequency hue patches (lush and dry meadow, autumn groves,
+ * mottled stone) so large areas read as painted rather than flat.
  */
-export function buildChunkMesh(padded: Uint8Array): { opaque: THREE.BufferGeometry | null; water: THREE.BufferGeometry | null; glow: THREE.BufferGeometry | null } {
+function voxelTint(id: number, rgb: number[], wx: number, wy: number, wz: number): number[] {
+  if (id === Block.GRASS) {
+    const p = patch(11, wx, wz, 9) * 0.7 + patch(12, wx, wz, 3.5) * 0.3;
+    return p > 0.5 ? mix3(rgb, GRASS_DRY, (p - 0.5) * 0.9) : mix3(rgb, GRASS_LUSH, (0.5 - p) * 1.1);
+  }
+  if (id === Block.LEAVES) {
+    // Whole trees share a tint: most are green, a few blaze gold or rust.
+    const g = hash2(77, Math.floor(wx / 5), Math.floor(wz / 5));
+    const base = g > 0.88 ? LEAF_RUST : g > 0.74 ? LEAF_GOLD : g > 0.5 ? mix3(rgb, LEAF_LIGHT, 0.6) : rgb;
+    return mix3(base, LEAF_LIGHT, hash2(78, wx * 3 + wy, wz) * 0.25);
+  }
+  if (id === Block.STONE || id === Block.COBBLE) return mix3(rgb, [rgb[0]! * 0.8, rgb[1]! * 0.85, rgb[2]! * 0.95], patch(13, wx + wy, wz - wy, 4));
+  return rgb;
+}
+
+/**
+ * Face-culled mesher with per-vertex ambient occlusion, painted colour variation, convex-edge flags for the bevel
+ * shader, and small grass tufts / wildflowers on open meadow. Input: 18^3 padded voxel array (chunk + 1-voxel border)
+ * and the chunk's world origin. Output: opaque, water and glow geometries in chunk-local space.
+ */
+export function buildChunkMesh(padded: Uint8Array, ox = 0, oy = 0, oz = 0): { opaque: THREE.BufferGeometry | null; water: THREE.BufferGeometry | null; glow: THREE.BufferGeometry | null } {
   const lit = new Buffers();
   const water = new Buffers();
   const glow = new Buffers();
@@ -101,13 +157,32 @@ export function buildChunkMesh(padded: Uint8Array): { opaque: THREE.BufferGeomet
           continue;
         }
         const pal = PALETTE.get(id)!;
+        const wx = ox + x, wy = oy + y, wz = oz + z;
         // Mana veins are drawn unlit so they glow in tunnels and at night.
         const solid = BLOCKS[id]?.glow ? glow : lit;
-        const jitter = 0.93 + hash2(id * 31, x * 73 + y * 19, z * 37 + y * 11) * 0.12;
+        const jitter = 0.92 + hash2(id * 31, wx * 73 + wy * 19, wz * 37 + wy * 11) * 0.14;
+        const top = voxelTint(id, pal.top, wx, wy, wz);
+        const side = id === Block.GRASS ? pal.sideLow : voxelTint(id, pal.side, wx, wy, wz);
+        const sideLow = id === Block.GRASS ? pal.sideLow : voxelTint(id, pal.sideLow, wx, wy, wz);
         for (const f of FACES) {
           const nb = padded[pidx(x + f.n[0], y + f.n[1], z + f.n[2])]!;
           if (nb === UNKNOWN || isOpaque(nb)) continue;
           const base = solid.pos.length / 3;
+          // Convex edges: the in-plane neighbour is open, so this face rounds over onto the next one.
+          const ax = f.n[0] !== 0 ? 0 : f.n[1] !== 0 ? 1 : 2;
+          const a1 = (ax + 1) % 3, a2 = (ax + 2) % 3;
+          let mask = PATTERN[id] ?? 0;
+          const open = (axis: number, s: number) => {
+            const d = [0, 0, 0]; d[axis] = s;
+            const v = padded[pidx(x + d[0]!, y + d[1]!, z + d[2]!)]!;
+            return v !== UNKNOWN && !isOpaque(v);
+          };
+          if (open(a1, -1)) mask |= 1;
+          if (open(a1, 1)) mask |= 2;
+          if (open(a2, -1)) mask |= 4;
+          if (open(a2, 1)) mask |= 8;
+          // Grass sides get a ragged turf lip over soil (drawn by the shader).
+          if (id === Block.GRASS && f.kind === 'side' && !isOpaque(padded[pidx(x, y + 1, z)]!)) mask |= FX_GRASS_SIDE;
           const ao: number[] = [];
           for (const c of f.corners) {
             // AO: sample the three voxels touching this corner in the layer in front of the face.
@@ -119,31 +194,59 @@ export function buildChunkMesh(padded: Uint8Array): { opaque: THREE.BufferGeomet
             const cc = occludes(padded[pidx(lx + f.u[0] * cu + f.v[0] * cv, ly + f.u[1] * cu + f.v[1] * cv, lz + f.u[2] * cu + f.v[2] * cv)]!) ? 1 : 0;
             const level = s1 && s2 ? 0 : 3 - (s1 + s2 + cc);
             ao.push(level);
-            const rgb = f.kind === 'top' ? pal.top : f.kind === 'bottom' ? pal.bottom : c[1] === 1 ? pal.side : pal.sideLow;
-            const k = AO_LEVELS[level]! * jitter;
+            const rgb = f.kind === 'top' ? top : f.kind === 'bottom' ? pal.bottom : c[1] === 1 ? side : sideLow;
             solid.pos.push(x + c[0], y + c[1], z + c[2]);
             solid.nor.push(f.n[0], f.n[1], f.n[2]);
-            solid.col.push(rgb[0]! * k, rgb[1]! * k, rgb[2]! * k);
+            solid.col.push(rgb[0]! * jitter, rgb[1]! * jitter, rgb[2]! * jitter);
+            solid.fx.push(mask, AO_LEVELS[level]!, jitter);
           }
           // Flip the quad diagonal to avoid anisotropic AO artefacts.
           if (ao[0]! + ao[2]! < ao[1]! + ao[3]!) solid.idx.push(base + 1, base + 2, base + 3, base + 1, base + 3, base);
           else solid.idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
         }
+        if (id === Block.GRASS && padded[pidx(x, y + 1, z)] === Block.AIR) emitMeadowDecor(lit, x, y + 1, z, wx, wy, wz, top);
       }
     }
   }
   return { opaque: lit.toGeometry(), water: water.toGeometry(), glow: glow.toGeometry() };
 }
 
+/** Purely cosmetic grass tufts, wildflowers and pebbles on open grass (no collision; gone when the cell is built on). */
+function emitMeadowDecor(out: Buffers, x: number, y: number, z: number, wx: number, wy: number, wz: number, grass: number[]): void {
+  const r = hash2(91, wx * 7 + wy, wz * 13 - wy);
+  const meadow = patch(14, wx, wz, 6);
+  if (r < 0.06 + meadow * 0.1) {
+    // A tuft of three to five blades.
+    const n = 3 + Math.floor(hash2(92, wx, wz) * 3);
+    const col = mix3(mix3(grass, TUFT, 0.6), TUFT_DRY, patch(11, wx, wz, 9) > 0.55 ? 0.5 : 0);
+    const cx = 0.25 + hash2(93, wx, wz) * 0.5, cz = 0.25 + hash2(94, wx, wz) * 0.5;
+    for (let i = 0; i < n; i++) {
+      const bx = cx + (hash2(95 + i, wx, wz) - 0.5) * 0.3, bz = cz + (hash2(99 + i, wx, wz) - 0.5) * 0.3;
+      const h = 0.1 + hash2(103 + i, wx, wz) * 0.16;
+      emitBox(out, x, y, z, [bx - 0.045, 0, bz - 0.03], [bx + 0.045, h, bz + 0.03], col, 1.45);
+    }
+  } else if (r < 0.085 + meadow * 0.08) {
+    const petal = FLOWERS[Math.floor(hash2(96, wx, wz) * FLOWERS.length)]!;
+    const cx = 0.3 + hash2(97, wx, wz) * 0.4, cz = 0.3 + hash2(98, wx, wz) * 0.4;
+    emitBox(out, x, y, z, [cx - 0.025, 0, cz - 0.025], [cx + 0.025, 0.2, cz + 0.025], STEM, 1);
+    emitBox(out, x, y, z, [cx - 0.07, 0.2, cz - 0.07], [cx + 0.07, 0.28, cz + 0.07], petal, 1.1);
+  } else if (r > 0.985) {
+    const cx = 0.3 + hash2(97, wx, wz) * 0.4, cz = 0.3 + hash2(98, wx, wz) * 0.4;
+    emitBox(out, x, y, z, [cx - 0.1, 0, cz - 0.08], [cx + 0.1, 0.08, cz + 0.08], PEBBLE, 1);
+  }
+}
+
 /** Axis-aligned box (in-cell coordinates) with plain per-face shading; used for gate bars. */
-function emitBox(out: Buffers, x: number, y: number, z: number, a: [number, number, number], b: [number, number, number], rgb: number[]): void {
+function emitBox(out: Buffers, x: number, y: number, z: number, a: [number, number, number], b: [number, number, number], rgb: number[], bright = 1): void {
   for (const f of FACES) {
+    if (f.kind === 'bottom' && a[1] === 0) continue;
     const base = out.pos.length / 3;
-    const shade = f.kind === 'top' ? 1 : f.kind === 'bottom' ? 0.55 : f.n[0] !== 0 ? 0.8 : 0.7;
+    const shade = (f.kind === 'top' ? 1 : f.kind === 'bottom' ? 0.55 : f.n[0] !== 0 ? 0.85 : 0.75) * bright;
     for (const c of f.corners) {
       out.pos.push(x + (c[0] ? b[0] : a[0]), y + (c[1] ? b[1] : a[1]), z + (c[2] ? b[2] : a[2]));
       out.nor.push(f.n[0], f.n[1], f.n[2]);
       out.col.push(rgb[0]! * shade, rgb[1]! * shade, rgb[2]! * shade);
+      out.fx.push(FX_FLAT, 1, 1);
     }
     out.idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
   }
@@ -154,7 +257,7 @@ function emitBox(out: Buffers, x: number, y: number, z: number, a: [number, numb
  * so only a short crossbar band shows and units can walk underneath.
  */
 function emitGate(padded: Uint8Array, out: Buffers, x: number, y: number, z: number, open: boolean): void {
-  const wood = PALETTE.get(Block.GATE_OPEN)!.side;
+  const wood = PALETTE.get(Block.GATE_OPEN)!.side as number[];
   const iron = [0.12, 0.12, 0.13];
   // Bars run across whichever horizontal axis the wall continues along.
   const alongX = isGate(padded[pidx(x + 1, y, z)]!) || isGate(padded[pidx(x - 1, y, z)]!)

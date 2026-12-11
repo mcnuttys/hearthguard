@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { cellKey, instanceCells, type BlueprintInstance } from '@hearthguard/shared';
 import { VoxelInstances, blockColor } from './voxelInstances';
 import type { ClientWorld } from './world';
@@ -13,21 +14,28 @@ interface ClientBlueprint {
   dirty: boolean;
 }
 
-/** Wooden cross-braced scaffolding frame for one cell: four posts, top rails and side diagonals. */
-function scaffoldGeometry(): THREE.BufferGeometry {
-  const parts: THREE.BufferGeometry[] = [];
-  const t = 0.09;
-  for (const [x, z] of [[0.06, 0.06], [0.94, 0.06], [0.06, 0.94], [0.94, 0.94]] as const)
-    parts.push(new THREE.BoxGeometry(t, 1, t).translate(x - 0.5, 0, z - 0.5));
-  for (const z of [0.06, 0.94]) parts.push(new THREE.BoxGeometry(1, t * 0.8, t * 0.8).translate(0, 0.45, z - 0.5));
-  for (const x of [0.06, 0.94]) parts.push(new THREE.BoxGeometry(t * 0.8, t * 0.8, 1).translate(x - 0.5, 0.45, 0));
-  const diag = Math.SQRT2 * 0.92;
-  for (const [z, s] of [[0.06, 1], [0.94, -1]] as const)
-    parts.push(new THREE.BoxGeometry(diag, t * 0.6, t * 0.6).rotateZ((Math.PI / 4) * s).translate(0, 0, z - 0.5));
-  for (const [x, s] of [[0.06, 1], [0.94, -1]] as const)
-    parts.push(new THREE.BoxGeometry(t * 0.6, t * 0.6, diag).rotateX((Math.PI / 4) * s).translate(x - 0.5, 0, 0));
-  return mergeGeometries(parts.map((g) => g.toNonIndexed()))!;
-}
+/**
+ * Scaffolding is assembled from a few instanced timber pieces chosen per cell from its neighbours, so it reads
+ * as one hand-built frame rather than a lattice of identical cubes: shared posts on grid corners, plank decks every
+ * other level (and on top), guard rails and a single diagonal brace only on the outward faces.
+ */
+const hash3 = (x: number, y: number, z: number) => {
+  let h = Math.imul(x, 374761393) ^ Math.imul(y, 668265263) ^ Math.imul(z, 2147483647);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+};
+const SCAFFOLD_PIECES = (() => {
+  const rb = (w: number, h: number, d: number) => new RoundedBoxGeometry(w, h, d, 1, Math.min(w, h, d) * 0.3);
+  const deckParts: THREE.BufferGeometry[] = [];
+  for (let i = 0; i < 3; i++) deckParts.push(rb(1.0, 0.05, 0.29).translate(0, 0, -0.32 + i * 0.32));
+  return {
+    post: rb(0.09, 1.0, 0.09),
+    deck: mergeGeometries(deckParts.map((g) => (g.index ? g.toNonIndexed() : g)))!,
+    rail: rb(1.0, 0.06, 0.06),
+    brace: rb(Math.SQRT2 * 0.98, 0.055, 0.055).rotateZ(Math.PI / 4),
+  };
+})();
+type ScaffoldPiece = keyof typeof SCAFFOLD_PIECES;
 
 /** Client mirror of active blueprints: holographic unbuilt voxels, scaffolding, and cell lookups. */
 export class BlueprintView {
@@ -39,9 +47,8 @@ export class BlueprintView {
   private readonly ghostMaterial = new THREE.MeshLambertMaterial({
     transparent: true, opacity: 0.38, depthWrite: false, emissive: 0x2a6f8f, emissiveIntensity: 0.6,
   });
-  private scaffold: THREE.InstancedMesh | null = null;
-  private readonly scaffoldGeo = scaffoldGeometry();
-  private readonly scaffoldMat = new THREE.MeshLambertMaterial({ color: 0xc08a50 });
+  private scaffold: THREE.InstancedMesh[] = [];
+  private readonly scaffoldMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
   private scaffoldDirty = false;
 
   constructor(private readonly world: ClientWorld) {}
@@ -161,20 +168,62 @@ export class BlueprintView {
 
   private rebuildScaffolding(): void {
     this.scaffoldDirty = false;
-    if (this.scaffold) { this.group.remove(this.scaffold); this.scaffold.dispose(); this.scaffold = null; }
-    const n = this.scaffoldOwner.size;
-    if (n === 0) return;
-    const mesh = new THREE.InstancedMesh(this.scaffoldGeo, this.scaffoldMat, n);
-    const m = new THREE.Matrix4();
-    let i = 0;
+    for (const m of this.scaffold) { this.group.remove(m); m.dispose(); }
+    this.scaffold = [];
+    if (this.scaffoldOwner.size === 0) return;
+    const out: Record<ScaffoldPiece, Array<{ m: THREE.Matrix4; c: number }>> = { post: [], deck: [], rail: [], brace: [] };
+    const has = (x: number, y: number, z: number) => this.scaffoldOwner.has(cellKey(x, y, z));
+    const solidish = (x: number, y: number, z: number) => has(x, y, z) || this.cellOwner.has(cellKey(x, y, z));
+    const posts = new Set<string>();
+    const q = new THREE.Quaternion();
+    const up = new THREE.Vector3(0, 1, 0);
+    const one = new THREE.Vector3(1, 1, 1);
+    const put = (piece: ScaffoldPiece, x: number, y: number, z: number, yaw = 0, _unused = false, tint = 0) => {
+      q.setFromAxisAngle(up, yaw);
+      const m = new THREE.Matrix4().compose(new THREE.Vector3(x, y, z), q, one);
+      out[piece].push({ m, c: tint });
+    };
+    const SIDES: Array<[number, number, number]> = [[1, 0, Math.PI / 2], [-1, 0, Math.PI / 2], [0, 1, 0], [0, -1, 0]];
     for (const k of this.scaffoldOwner.keys()) {
       const [x, y, z] = k.split(',').map(Number) as [number, number, number];
-      mesh.setMatrixAt(i++, m.makeTranslation(x + 0.5, y + 0.5, z + 0.5));
+      const tint = hash3(x, y, z);
+      for (const [cx, cz] of [[0, 0], [1, 0], [0, 1], [1, 1]] as const) {
+        const pk = `${x + cx},${y},${z + cz}`;
+        if (posts.has(pk)) continue;
+        posts.add(pk);
+        put('post', x + cx + (cx ? -0.05 : 0.05), y + 0.5, z + cz + (cz ? -0.05 : 0.05), 0, false, tint);
+      }
+      const top = !has(x, y + 1, z);
+      const deckLevel = top || y % 2 === 1;
+      if (deckLevel) put('deck', x + 0.5, y + 0.975, z + 0.5, (y & 2) ? Math.PI / 2 : 0, false, hash3(z, y, x));
+      for (const [dx, dz, yaw] of SIDES) {
+        if (solidish(x + dx, y, z + dz)) continue;
+        // Outward face: rails at deck levels, one diagonal brace on alternate levels.
+        const fx = x + 0.5 + dx * 0.47, fz = z + 0.5 + dz * 0.47;
+        if (deckLevel) {
+          put('rail', fx, y + 0.95 + 0.45 * (top ? 1 : 0), fz, yaw, false, tint);
+          if (top) put('rail', fx, y + 1.18, fz, yaw, false, tint);
+        }
+        if (y % 2 === 0) put('brace', fx, y + 0.5, fz, yaw + (((x + z) & 1) === 1 ? Math.PI : 0), false, tint);
+      }
     }
-    mesh.castShadow = true;
-    mesh.frustumCulled = false;
-    this.scaffold = mesh;
-    this.group.add(mesh);
+    const col = new THREE.Color();
+    for (const piece of Object.keys(out) as ScaffoldPiece[]) {
+      const list = out[piece];
+      if (!list.length) continue;
+      const mesh = new THREE.InstancedMesh(SCAFFOLD_PIECES[piece], this.scaffoldMat, list.length);
+      list.forEach((e, i) => {
+        mesh.setMatrixAt(i, e.m);
+        // Each timber a slightly different shade, decks a little paler (sun-bleached).
+        col.setHex(piece === 'deck' ? 0xc8a070 : piece === 'post' ? 0x80603e : 0x9c7650).multiplyScalar(0.88 + e.c * 0.2);
+        mesh.setColorAt(i, col);
+      });
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.frustumCulled = false;
+      this.scaffold.push(mesh);
+      this.group.add(mesh);
+    }
   }
 
   scaffoldCells(): Array<[number, number, number]> {

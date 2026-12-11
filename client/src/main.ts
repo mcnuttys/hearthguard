@@ -7,6 +7,8 @@ import {
   type StationKind,
 } from '@hearthguard/shared';
 import { DayNight } from './daynight';
+import { Sky } from './sky';
+import { TownProps } from './props';
 import { Sfx } from './audio';
 import { Particles } from './particles';
 import { ScreenLayer } from './screenLayer';
@@ -33,7 +35,7 @@ const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as 
 $('room-name').textContent = room;
 
 // ---------- renderer / scene ----------
-const SKY = 0xa8d8f0;
+const SKY = 0xeee4c6;
 const canvas = $<HTMLCanvasElement>('game');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: params.has('debug') });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
@@ -41,6 +43,9 @@ renderer.setSize(innerWidth, innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
+// Filmic tone mapping rolls off highlights (hearth fire, runes, sunlit sand) instead of clipping them flat.
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(SKY);
@@ -48,7 +53,7 @@ scene.fog = new THREE.Fog(SKY, 55, 100);
 const camera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, 0.1, 400);
 
 // Warm late-afternoon sun + sky/ground hemisphere fill.
-const hemi = new THREE.HemisphereLight(0xd6ecff, 0xb48c62, 1.35);
+const hemi = new THREE.HemisphereLight(0xcfe4ff, 0xa88660, 1.6);
 scene.add(hemi);
 const sun = new THREE.DirectionalLight(0xffe1b0, 2.3);
 sun.castShadow = true;
@@ -60,9 +65,13 @@ sc.near = 1;
 sc.far = 200;
 sun.shadow.bias = -0.0006;
 sun.shadow.normalBias = 0.03;
+// Shadows stay readable but never go black: cozy, sun-dappled rather than harsh.
+sun.shadow.intensity = 0.72;
 scene.add(sun, sun.target);
 const SUN_OFFSET = new THREE.Vector3(-34, 62, -46);
 
+const sky = new Sky();
+scene.add(sky.group);
 const world = new ClientWorld();
 scene.add(world.group);
 const blueprints = new BlueprintView(world);
@@ -73,6 +82,8 @@ const villagers = new VillagerRenderer();
 scene.add(villagers.group);
 const townView = new TownView();
 scene.add(townView.group);
+const props = new TownProps(world.getBlock);
+scene.add(props.group);
 const dayNight = new DayNight();
 const sfx = new Sfx();
 const particles = new Particles();
@@ -199,7 +210,7 @@ const net = new Connection(room, params.get('name'), {
         for (const p of msg.players) remotes.add(p);
         renderPlayers();
         for (const v of msg.villagers) villagers.add(v);
-        townView.setTown(msg.town);
+        { townView.setTown(msg.town); props.setTown(msg.town); }
         renderStockpile(msg.stockpile);
         for (const bp of msg.blueprints) blueprints.add(bp);
         townView.setItems(msg.items, []);
@@ -380,7 +391,7 @@ const net = new Connection(room, params.get('name'), {
       case 'town':
         if ((msg.town.chassisTier ?? 0) > townTier) { particles.sparkles(me.pos.x, me.pos.y + 0.5, me.pos.z, 40, 0x7ff6ff); sfx.play('fanfare'); }
         townTier = msg.town.chassisTier ?? 0;
-        townView.setTown(msg.town);
+        { townView.setTown(msg.town); props.setTown(msg.town); }
         break;
       case 'notice':
         toast(msg.message, 'warn');
@@ -892,8 +903,10 @@ function frame(now: number): void {
   }
 
   dayNight.update(dt);
-  dayNight.apply(scene, hemi, sun, SUN_OFFSET, followCam.extra);
+  dayNight.apply(scene, hemi, sun, SUN_OFFSET, followCam.extra, sky);
+  sky.update(camera, now / 1000, dayNight.daylight, dayNight.cloud);
   townView.night = 1 - dayNight.daylight;
+  props.update(now, townView.night, dt);
   sun.position.copy(me.pos).add(SUN_OFFSET);
   sun.target.position.copy(me.pos);
   for (let i = shockwaves.length - 1; i >= 0; i--) {
