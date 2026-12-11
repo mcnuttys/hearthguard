@@ -64,8 +64,7 @@ await A.screenshot({ path: `${OUT}/1-A-town-villagers.png` });
 const bench = town.workbenches[0];
 await hg(A, (b) => window.hearthguard.openBench(...b), bench);
 await hg(A, () => window.hearthguard.pressKey('Digit1')); // queue recipe 1 = Carpenter's Saw via the panel's hotkey
-await sleep(400);
-check('craft order queued from the workbench panel', (await hg(A, () => window.hearthguard.orders())).length === 1);
+check('craft order queued from the workbench panel', await waitFor(async () => (await hg(A, () => window.hearthguard.orders())).length === 1, 4000));
 await A.screenshot({ path: `${OUT}/2-A-workbench-panel.png` });
 const promoted = await waitFor(async () => (await vill(B)).some((v) => v.job === 'Carpenter'), 40000);
 const carp = (await vill(B)).find((v) => v.job === 'Carpenter');
