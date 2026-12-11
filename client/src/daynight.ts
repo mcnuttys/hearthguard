@@ -13,7 +13,7 @@ const SKY_DAY = C(0xe6e2cc), SKY_DUSK = C(0xffa26a), SKY_NIGHT = C(0x1a2444);
 const ZENITH_DAY = C(0x6fb0e2), ZENITH_DUSK = C(0x6a6aa8), ZENITH_NIGHT = C(0x060a1c);
 const SUN_DAY = C(0xffe2b4), SUN_DUSK = C(0xff9050), MOON = C(0x9fb4ff);
 const HEMI_SKY_DAY = C(0xcfe4ff), HEMI_SKY_NIGHT = C(0x34467e);
-const HEMI_GROUND_DAY = C(0xa88660), HEMI_GROUND_NIGHT = C(0x221a14);
+const HEMI_GROUND_DAY = C(0xa88660), HEMI_GROUND_NIGHT = C(0x3a3040);
 const CLOUD_DAY = C(0xfff6e8), CLOUD_DUSK = C(0xffb48a), CLOUD_NIGHT = C(0x2a3458);
 
 /**
@@ -85,7 +85,7 @@ export class DayNight {
     this.tmp.copy(SUN_DAY).lerp(SUN_DUSK, warm);
     sun.color.copy(MOON).lerp(this.tmp, d);
     sun.intensity = 0.3 + 2.2 * d;
-    hemi.intensity = 0.45 + 0.8 * d;
+    hemi.intensity = 0.8 + 0.45 * d;
     if (sky) {
       sky.sunDir.copy(sunOffset).normalize();
       sky.glow.copy(sun.color);
