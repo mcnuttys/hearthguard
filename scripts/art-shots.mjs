@@ -46,7 +46,32 @@ await shot('3-building', Math.PI * 1.3, 0.75, 18);
 // Character close-up: walk the Commander next to the hearth and frame the villagers around it.
 await page.evaluate(([x, y, z]) => window.hearthguard.teleport(x - 1.5, y + 1, z - 1.5), h);
 await sleep(1500);
+// A grove: find the densest patch of tree trunks near town and look across it.
+const grove = await page.evaluate(([hx, hy, hz]) => {
+  const g = window.hearthguard; let best = null, bestN = 0;
+  for (let x = hx - 40; x <= hx + 40; x += 4) for (let z = hz - 40; z <= hz + 40; z += 4) {
+    let n = 0;
+    for (let dx = -6; dx <= 6; dx++) for (let dz = -6; dz <= 6; dz++) for (let y = hy - 6; y < hy + 8; y++) if (g.getBlock(x + dx, y, z + dz) === 6) { n++; break; }
+    if (n > bestN) { bestN = n; best = [x, z]; }
+  }
+  return best && [best[0], g.groundAt(best[0], best[1]) ?? hy, best[1]];
+}, h);
 await shot('4-characters', Math.PI * 1.75, 0.3, 6.5, 1500);
+if (grove) {
+  // High overview pointed toward the grove so the mix of tree shapes is visible.
+  const yaw = Math.atan2(h[0] - grove[0], h[2] - grove[2]);
+  await shot('6-grove', yaw, 0.6, 30, 2500);
+}
+// Finish the cottage with the build-beam so the tiled roof shows.
+const cot = (await page.evaluate(() => window.hearthguard.blueprints())).find((b) => b.name === 'Timber Cottage');
+if (cot) {
+  for (let i = 0; i < 4; i++) await page.evaluate(() => window.hearthguard.send({ t: 'debug', cmd: 'grant' }));
+  await page.evaluate((id) => window.hearthguard.beam(id), cot.id);
+  for (let i = 0; i < 90; i++) { if (!(await page.evaluate(() => window.hearthguard.blueprints())).length) break; await sleep(1000); }
+  await page.evaluate(() => window.hearthguard.beam(null));
+  await sleep(2000);
+  await shot('7-cottage', Math.PI * 1.3, 0.7, 16, 1500);
+}
 await page.evaluate(() => window.hearthguard.send({ t: 'debug', cmd: 'night' }));
 await sleep(4000);
 await shot('5-night', Math.PI * 1.75, 0.8, 16, 1500);

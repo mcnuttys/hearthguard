@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
+import { VoxelGrid, vhash } from './voxelModel';
 import { Block, isSolid, type TownInfo } from '@hearthguard/shared';
 import { glowSprite } from './glow';
 
@@ -9,7 +9,7 @@ import { glowSprite } from './glow';
  * marking the plaza, and barrels and crates beside the workbenches. Props have no collision; each one hides
  * itself if its cell is built over or the ground under it is dug away.
  */
-const rb = (w: number, h: number, d: number, r = 0.04) => new RoundedBoxGeometry(w, h, d, 2, r);
+const rb = (w: number, h: number, d: number, _r = 0) => new THREE.BoxGeometry(w, h, d);
 const WOOD = new THREE.MeshLambertMaterial({ color: 0x7a5232 });
 const WOOD_LIGHT = new THREE.MeshLambertMaterial({ color: 0xa8784a });
 const IRON = new THREE.MeshLambertMaterial({ color: 0x3e3a38 });
@@ -26,8 +26,19 @@ const G = {
   lampCore: new THREE.BoxGeometry(0.2, 0.24, 0.2),
   fencePost: rb(0.14, 0.75, 0.14, 0.03).translate(0, 0.375, 0),
   rail: rb(1.0, 0.08, 0.07, 0.025),
-  barrel: new THREE.CylinderGeometry(0.28, 0.25, 0.72, 10).translate(0, 0.36, 0),
-  band: new THREE.CylinderGeometry(0.295, 0.295, 0.05, 10),
+  // Voxel barrel (1/14 m): a squared-off round with dark iron hoops and staves of slightly different wood.
+  barrel: (() => {
+    const g = new VoxelGrid();
+    for (let y = 0; y < 10; y++) {
+      const r = y === 0 || y === 9 ? 3.2 : 3.9;
+      for (let x = -4; x < 4; x++) for (let z = -4; z < 4; z++) {
+        if (Math.hypot(x + 0.5, z + 0.5) > r) continue;
+        const hoop = y === 1 || y === 8;
+        g.set(x, y, z, hoop ? 0x3e3a38 : vhash(x, 0, z, 4) < 0.35 ? 0x9a6c40 : 0xa8784a);
+      }
+    }
+    return g.geometry(1 / 14, 0, 0, 0);
+  })(),
   crate: rb(0.56, 0.5, 0.56, 0.05).translate(0, 0.25, 0),
   crateLid: rb(0.6, 0.06, 0.6, 0.02).translate(0, 0.52, 0),
 };
@@ -133,8 +144,7 @@ export class TownProps {
 
   private barrel(): THREE.Group {
     const g = new THREE.Group();
-    g.add(new THREE.Mesh(G.barrel, WOOD_LIGHT));
-    for (const y of [0.14, 0.58]) { const b = new THREE.Mesh(G.band, IRON); b.position.y = y; g.add(b); }
+    g.add(new THREE.Mesh(G.barrel, new THREE.MeshLambertMaterial({ vertexColors: true })));
     return g;
   }
 

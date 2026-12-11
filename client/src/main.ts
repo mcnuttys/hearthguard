@@ -625,7 +625,7 @@ addEventListener('keydown', (e) => {
   if (e.code.startsWith('Digit') || e.code === 'Minus' || e.code === 'Equal') {
     const n = e.code === 'Minus' ? 11 : e.code === 'Equal' ? 12 : Number(e.code.slice(5)) || 10;
     if (openBench) { if (n >= 1 && n <= RECIPE_IDS.length) queueRecipe(RECIPE_IDS[n - 1]!); }
-    else if (build.custom) { if (n === 1) build.setMaterial('WOOD_PLANK'); if (n === 2) build.setMaterial('COBBLE_STONE'); }
+    else if (build.custom) { if (n === 1) build.setMaterial('WOOD_PLANK'); if (n === 2) build.setMaterial('COBBLE_STONE'); if (n === 3) build.setMaterial('ROOF_TILE'); }
     else if (build.active) { if (n >= 1) build.select(n - 1); }
     else if (n >= 1 && n <= PLACEABLE.length && !harvestMode) selectSlot(n - 1);
   }

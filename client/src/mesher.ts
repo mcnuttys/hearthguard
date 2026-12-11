@@ -61,13 +61,6 @@ const occludes = (id: number) => id !== UNKNOWN && isOpaque(id);
 export const FX_GRASS_SIDE = 16;
 /** Faces drawn flat (decorations, gate bars): no bevel, no grain. */
 export const FX_FLAT = 32;
-const FX_PLANK = 64, FX_BRICK = 128, FX_BARK = 256, FX_STRATA = 512;
-const PATTERN: Record<number, number> = {
-  [Block.PLANKS]: FX_PLANK, [Block.WORKBENCH]: FX_PLANK, [Block.STOCKPILE]: FX_PLANK,
-  [Block.COBBLE]: FX_BRICK, [Block.REINFORCED]: FX_BRICK, [Block.HEARTH]: FX_BRICK, [Block.MASON_BENCH]: FX_BRICK,
-  [Block.LOG]: FX_BARK,
-  [Block.SOIL]: FX_STRATA, [Block.STONE]: FX_STRATA, [Block.SANDSTONE]: FX_STRATA, [Block.GRASS]: FX_STRATA,
-};
 
 class Buffers {
   pos: number[] = [];
@@ -82,7 +75,6 @@ class Buffers {
     g.setAttribute('position', new THREE.Float32BufferAttribute(this.pos, 3));
     g.setAttribute('normal', new THREE.Float32BufferAttribute(this.nor, 3));
     g.setAttribute('color', new THREE.Float32BufferAttribute(this.col, 3));
-    if (this.fx.length) g.setAttribute('fx', new THREE.Float32BufferAttribute(this.fx, 3));
     g.setIndex(this.pos.length / 3 > 65535 ? new THREE.Uint32BufferAttribute(this.idx, 1) : new THREE.Uint16BufferAttribute(this.idx, 1));
     g.computeBoundingSphere();
     return g;
@@ -176,7 +168,7 @@ export function buildChunkMesh(padded: Uint8Array, ox = 0, oy = 0, oz = 0): { op
           // Convex edges: the in-plane neighbour is open, so this face rounds over onto the next one.
           const ax = f.n[0] !== 0 ? 0 : f.n[1] !== 0 ? 1 : 2;
           const a1 = (ax + 1) % 3, a2 = (ax + 2) % 3;
-          let mask = PATTERN[id] ?? 0;
+          let mask = 0;
           const open = (axis: number, s: number) => {
             const d = [0, 0, 0]; d[axis] = s;
             const v = padded[pidx(x + d[0]!, y + d[1]!, z + d[2]!)]!;
@@ -199,12 +191,32 @@ export function buildChunkMesh(padded: Uint8Array, ox = 0, oy = 0, oz = 0): { op
             const cc = occludes(padded[pidx(lx + f.u[0] * cu + f.v[0] * cv, ly + f.u[1] * cu + f.v[1] * cv, lz + f.u[2] * cu + f.v[2] * cv)]!) ? 1 : 0;
             const level = s1 && s2 ? 0 : 3 - (s1 + s2 + cc);
             ao.push(level);
+          }
+          const grassLip = (mask & FX_GRASS_SIDE) !== 0;
+          if (grassLip) {
+            // Grass side: a crisp band of turf over soil, as two flat-coloured quads (no texture).
+            const LIP = 0.75;
+            for (const [y0, y1, rgb] of [[0, LIP, sideLow], [LIP, 1, GRASS_SIDE]] as const) {
+              const b0 = solid.pos.length / 3;
+              f.corners.forEach((c, ci) => {
+                const cy = c[1] === 1 ? y1 : y0;
+                const k = (cy === 0 || cy === 1 ? AO_LEVELS[ao[ci]!]! : 1) * jitter;
+                solid.pos.push(x + c[0], y + cy, z + c[2]);
+                solid.nor.push(f.n[0], f.n[1], f.n[2]);
+                solid.col.push(rgb[0]! * k, rgb[1]! * k, rgb[2]! * k);
+              });
+              solid.idx.push(b0, b0 + 1, b0 + 2, b0, b0 + 2, b0 + 3);
+            }
+            emitTurfDrips(solid, x, y, z, f.n, wx, wy, wz);
+            continue;
+          }
+          f.corners.forEach((c, ci) => {
             const rgb = f.kind === 'top' ? top : f.kind === 'bottom' ? pal.bottom : c[1] === 1 ? side : sideLow;
+            const k = AO_LEVELS[ao[ci]!]! * jitter;
             solid.pos.push(x + c[0], y + c[1], z + c[2]);
             solid.nor.push(f.n[0], f.n[1], f.n[2]);
-            solid.col.push(rgb[0]! * jitter, rgb[1]! * jitter, rgb[2]! * jitter);
-            solid.fx.push(mask, AO_LEVELS[level]!, jitter);
-          }
+            solid.col.push(rgb[0]! * k, rgb[1]! * k, rgb[2]! * k);
+          });
           // Flip the quad diagonal to avoid anisotropic AO artefacts.
           if (ao[0]! + ao[2]! < ao[1]! + ao[3]!) solid.idx.push(base + 1, base + 2, base + 3, base + 1, base + 3, base);
           else solid.idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
@@ -267,6 +279,22 @@ function emitLeaves(padded: Uint8Array, out: Buffers, x: number, y: number, z: n
       }
       out.idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
     }
+  }
+}
+
+const GRASS_SIDE = linear(BLOCKS[Block.GRASS]!.side);
+
+/** One or two little voxel tufts of turf hanging just below the grass band on a cliff edge (real geometry). */
+function emitTurfDrips(out: Buffers, x: number, y: number, z: number, n: [number, number, number], wx: number, wy: number, wz: number): void {
+  const count = Math.floor(hash2(301, wx * 3 + n[0], wz * 5 + n[2] + wy) * 3);
+  for (let i = 0; i < count; i++) {
+    const t = Math.floor(hash2(302 + i, wx + n[2] * 7, wz + n[0] * 7) * 7) / 8;
+    const h = 0.125 * (1 + Math.floor(hash2(310 + i, wx, wz + wy) * 2));
+    const a: [number, number, number] = [0, 0.75 - h, 0], b: [number, number, number] = [1, 0.75, 1];
+    const along = n[0] !== 0 ? 2 : 0, across = n[0] !== 0 ? 0 : 2;
+    a[along] = t; b[along] = t + 0.125;
+    if (n[across]! > 0) { a[across] = 1; b[across] = 1.03; } else { a[across] = -0.03; b[across] = 0; }
+    emitBox(out, x, y, z, a, b, GRASS_SIDE, 1);
   }
 }
 

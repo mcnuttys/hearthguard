@@ -19,12 +19,14 @@ export const BLOCK_COST: Partial<Record<number, ResourceType>> = {
   [Block.RUNE_FORGE]: Resource.IRON,
   [Block.REINFORCED]: Resource.STONE,
   [Block.GATE_OPEN]: Resource.IRON,
+  [Block.ROOF_TILE]: Resource.WOOD,
 };
 
 /** Resource awarded to the town when a Commander digs a block. */
 export const DIG_REWARD: Partial<Record<number, ResourceType>> = {
   [Block.LOG]: Resource.WOOD,
   [Block.PLANKS]: Resource.WOOD,
+  [Block.ROOF_TILE]: Resource.WOOD,
   [Block.WORKBENCH]: Resource.WOOD,
   [Block.STONE]: Resource.STONE,
   [Block.COBBLE]: Resource.STONE,

@@ -3,7 +3,6 @@ import {
   Block, CHUNK_SIZE, CHUNK_VOLUME, WORLD_CHUNKS_Y, chunkKey, toChunk, toLocal, voxelIndex,
 } from '@hearthguard/shared';
 import { UNKNOWN, buildChunkMesh } from './mesher';
-import { createTerrainMaterial } from './terrainMaterial';
 
 interface ClientChunk {
   cx: number;
@@ -21,7 +20,7 @@ export class ClientWorld {
   private readonly chunks = new Map<string, ClientChunk>();
   private readonly dirty = new Set<ClientChunk>();
   readonly group = new THREE.Group();
-  readonly terrainMaterial = createTerrainMaterial();
+  readonly terrainMaterial = new THREE.MeshLambertMaterial({ vertexColors: true });
   /** Unlit: mana veins glow in the dark. */
   readonly glowMaterial = new THREE.MeshBasicMaterial({ vertexColors: true });
   readonly waterMaterial = new THREE.MeshLambertMaterial({

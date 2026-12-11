@@ -24,6 +24,8 @@ export const Block = {
   GATE_CLOSED: 19,
   MASON_BENCH: 20,
   RUNE_FORGE: 21,
+  /** Glazed clay roof tiles: the colourful roofs that make a town read from afar. */
+  ROOF_TILE: 22,
 } as const;
 export type BlockId = (typeof Block)[keyof typeof Block];
 
@@ -68,6 +70,7 @@ export const BLOCKS: Record<number, BlockInfo> = {
   [Block.GATE_OPEN]: info('Town Gate (open)', false, false, 0x6b4a2c, 0x5a3c22, 0x4a3018),
   [Block.GATE_CLOSED]: info('Town Gate (locked)', true, false, 0x4a3a2c, 0x3e3026, 0x3a2c20),
   [Block.MASON_BENCH]: info("Mason's Workbench", true, true, 0xa9a39a, 0x6f6a63, 0x5d5852),
+  [Block.ROOF_TILE]: info('Roof Tiles', true, true, 0xc4553a, 0xb04a32, 0x8a3a28),
   [Block.RUNE_FORGE]: { ...info('Rune Forge', true, true, 0x3a3440, 0x4a4252, 0x2e2a33), glow: false },
 };
 

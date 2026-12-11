@@ -1,6 +1,5 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { cellKey, instanceCells, type BlueprintInstance } from '@hearthguard/shared';
 import { VoxelInstances, blockColor } from './voxelInstances';
 import type { ClientWorld } from './world';
@@ -25,7 +24,7 @@ const hash3 = (x: number, y: number, z: number) => {
   return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
 };
 const SCAFFOLD_PIECES = (() => {
-  const rb = (w: number, h: number, d: number) => new RoundedBoxGeometry(w, h, d, 1, Math.min(w, h, d) * 0.3);
+  const rb = (w: number, h: number, d: number) => new THREE.BoxGeometry(w, h, d);
   const deckParts: THREE.BufferGeometry[] = [];
   for (let i = 0; i < 3; i++) deckParts.push(rb(1.0, 0.05, 0.29).translate(0, 0, -0.32 + i * 0.32));
   return {

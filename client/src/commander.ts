@@ -1,28 +1,34 @@
 import * as THREE from 'three';
-import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { CHASSIS_INFO, type ChassisId } from '@hearthguard/shared';
 import { glowSprite } from './glow';
-import { addVoxelGrain } from './voxelGrain';
+import { VoxelGrid, vhash } from './voxelModel';
 
-/** Shared geometries/materials so every Commander re-uses the same GPU buffers. Rounded edges read as carved stone. */
-const rb = (w: number, h: number, d: number, r: number) => new RoundedBoxGeometry(w, h, d, 1, r * 0.35);
+/**
+ * Shared voxel models (1/14 m grid) so every Commander re-uses the same GPU buffers. Stone is hand-shaded voxel by
+ * voxel from a few tones; team-coloured parts are modelled in white/grey and tinted by their material.
+ */
+const U = 1 / 14;
+const STONE_TONES = [0x9c9083, 0x928678, 0xa89c8e];
+const DARK_TONES = [0x766a5e, 0x6c6155, 0x80746a];
+const tone = (tones: number[], s: number) => (x: number, y: number, z: number) => tones[Math.floor(vhash(x, y, z, s) * tones.length)]!;
+const grid = () => new VoxelGrid();
 const GEO = {
-  leg: rb(0.32, 0.64, 0.36, 0.09).translate(0, -0.32, 0),
-  foot: rb(0.36, 0.14, 0.44, 0.05).translate(0, -0.6, 0.04),
-  arm: rb(0.24, 0.56, 0.26, 0.08).translate(0, -0.28, 0),
-  fist: rb(0.32, 0.28, 0.32, 0.09).translate(0, -0.64, 0.02),
-  torso: rb(0.86, 0.68, 0.58, 0.16),
-  pad: rb(0.38, 0.2, 0.44, 0.08),
-  head: rb(0.64, 0.52, 0.56, 0.15),
-  eye: rb(0.12, 0.09, 0.03, 0.02),
-  rune: rb(0.2, 0.2, 0.03, 0.03),
-  crest: rb(0.1, 0.16, 0.36, 0.04),
-  moss: rb(0.42, 0.08, 0.36, 0.04),
-  mossSmall: rb(0.2, 0.06, 0.22, 0.03),
+  leg: grid().box(0, 0, 0, 4, 9, 5, tone(DARK_TONES, 1)).geometry(U, 2, 9, 2.5),
+  foot: grid().box(0, 0, 0, 5, 2, 6, tone(STONE_TONES, 2)).geometry(U, 2.5, 9, 2.5),
+  arm: grid().box(0, 0, 0, 3, 8, 4, tone(STONE_TONES, 3)).geometry(U, 1.5, 8, 2),
+  fist: grid().box(0, 0, 0, 4, 4, 4, tone(DARK_TONES, 4)).geometry(U, 2, 9, 2),
+  torso: grid().box(0, 0, 0, 12, 10, 8, tone(STONE_TONES, 5)).trimVerticalEdges(0, 0, 0, 12, 10, 8).geometry(U, 6, 5, 4),
+  pad: grid().box(0, 0, 0, 5, 3, 6, (x, y, z) => (y === 0 ? 0xc8c8c8 : vhash(x, y, z, 6) < 0.25 ? 0xe4e4e4 : 0xffffff)).trimTopEdges(0, 2, 0, 5, 6).geometry(U, 2.5, 1.5, 3),
+  head: grid().box(0, 0, 0, 9, 7, 8, tone(STONE_TONES, 7)).trimTopEdges(0, 6, 0, 9, 8).trimVerticalEdges(0, 0, 0, 9, 7, 8).geometry(U, 4.5, 3.5, 4),
+  eye: grid().box(0, 0, 0, 2, 1, 1, 0xffffff).geometry(U, 1, 0.5, 0.5),
+  rune: grid().box(0, 0, 0, 3, 3, 1, (x, y) => (x === 1 || y === 1 ? 0xffffff : null)).geometry(U, 1.5, 1.5, 0.5),
+  crest: grid().box(0, 0, 0, 1, 2, 5, (_x, y, z) => (y === 1 && (z === 0 || z === 4) ? null : 0xffffff)).geometry(U, 0.5, 1, 2.5),
+  moss: grid().box(0, 0, 0, 6, 1, 5, (x, y, z) => (vhash(x, y, z, 8) < 0.2 ? null : vhash(x, y, z, 9) < 0.4 ? 0x5e8a34 : 0x6f9e3e)).box(1, 1, 1, 4, 2, 3, 0x7cae46).geometry(U, 3, 0.5, 2.5),
+  mossSmall: grid().box(0, 0, 0, 3, 1, 3, (x, y, z) => (vhash(x, y, z, 10) < 0.3 ? 0x5e8a34 : 0x6f9e3e)).geometry(U, 1.5, 0.5, 1.5),
 };
-const STONE = addVoxelGrain(new THREE.MeshLambertMaterial({ color: 0x9c9083 }), 0.08, 0.14);
-const STONE_DARK = addVoxelGrain(new THREE.MeshLambertMaterial({ color: 0x766a5e }), 0.08, 0.14);
-const MOSS = addVoxelGrain(new THREE.MeshLambertMaterial({ color: 0x6f9e3e }), 0.08, 0.14);
+const STONE = new THREE.MeshLambertMaterial({ color: 0xffffff, vertexColors: true });
+const STONE_DARK = STONE;
+const MOSS = STONE;
 const RUNE = new THREE.MeshLambertMaterial({ color: 0x7ff6ff, emissive: 0x3fd8ff, emissiveIntensity: 1.6 });
 
 export interface CommanderMesh {
@@ -49,7 +55,7 @@ export interface CommanderMesh {
  * moss growing on the crown and shoulders, team-coloured pauldrons and crest. Origin at feet, facing +Z.
  */
 export function createCommanderMesh(color: number, name?: string): CommanderMesh {
-  const accent = new THREE.MeshLambertMaterial({ color });
+  const accent = new THREE.MeshLambertMaterial({ color, vertexColors: true });
   const root = new THREE.Group();
   const part = (geo: THREE.BufferGeometry, mat: THREE.Material, x: number, y: number, z: number, parent: THREE.Object3D = root) => {
     const m = new THREE.Mesh(geo, mat);
@@ -114,7 +120,7 @@ export function setChassis(c: CommanderMesh, chassis: ChassisId): void {
   c.rune.emissive.setHex(col);
   (c.halo.material as THREE.SpriteMaterial).color.setHex(col);
   const add = (parent: THREE.Object3D, w: number, h: number, d: number, mat: THREE.Material, x: number, y: number, z: number, rx = 0, rz = 0) => {
-    const m = new THREE.Mesh(new RoundedBoxGeometry(w, h, d, 2, Math.min(0.04, w / 2 - 0.001, h / 2 - 0.001, d / 2 - 0.001)), mat);
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
     m.position.set(x, y, z);
     m.rotation.set(rx, 0, rz);
     m.castShadow = true;

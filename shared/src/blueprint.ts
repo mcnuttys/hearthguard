@@ -4,7 +4,7 @@ import type { BlockGetter } from './physics';
 import { BLOCK_COST, type ResourceType } from './resources';
 
 /** Buildable voxel types used by blueprints (string names keep exported JSON readable). */
-export const VOXEL_TYPES = { WOOD_PLANK: Block.PLANKS, COBBLE_STONE: Block.COBBLE } as const;
+export const VOXEL_TYPES = { WOOD_PLANK: Block.PLANKS, COBBLE_STONE: Block.COBBLE, ROOF_TILE: Block.ROOF_TILE } as const;
 export type VoxelType = keyof typeof VOXEL_TYPES;
 export const isVoxelType = (v: unknown): v is VoxelType => typeof v === 'string' && v in VOXEL_TYPES;
 export const voxelTypeToBlock = (t: VoxelType): number => VOXEL_TYPES[t];
@@ -182,6 +182,7 @@ function buildPreset(id: string, name: string, w: number, h: number, d: number, 
 
 const W: VoxelType = 'WOOD_PLANK';
 const S: VoxelType = 'COBBLE_STONE';
+const R: VoxelType = 'ROOF_TILE';
 
 /** Timber Cottage (2-story), 6 wide x 7 tall x 6 deep. Door faces -Z. */
 const COTTAGE = buildPreset('preset-cottage', 'Timber Cottage', 6, 7, 6, (x, y, z) => {
@@ -202,8 +203,8 @@ const COTTAGE = buildPreset('preset-cottage', 'Timber Cottage', 6, 7, 6, (x, y, 
     if ((x === 0 || x === 5) && (z === 2 || z === 3)) return null; // upstairs windows
     return corner ? S : W;
   }
-  if (y === 5) return edge ? W : null;
-  return x >= 1 && x <= 4 && z >= 1 && z <= 4 ? W : null; // y === 6: inset roof cap
+  if (y === 5) return edge ? R : null; // tiled eaves
+  return x >= 1 && x <= 4 && z >= 1 && z <= 4 ? R : null; // y === 6: inset tiled roof cap
 });
 
 /** Watchtower, 4 x 10 x 4: stone base and corners, timber walls, lookout platform and crenellations. */
@@ -218,7 +219,7 @@ const WATCHTOWER = buildPreset('preset-watchtower', 'Watchtower', 4, 10, 4, (x, 
     if ((y === 4) && (x === 0 || x === 3) && (z === 1 || z === 2)) return null; // arrow slits
     return W;
   }
-  if (y === 7) return W; // lookout floor
+  if (y === 7) return edge ? R : W; // lookout floor with a tiled rim
   if (y === 8) return edge ? ((x + z) % 2 === 0 ? S : W) : null;
   return corner ? S : null; // y === 9 crenellations
 });
