@@ -24,6 +24,8 @@ export const Block = {
   GATE_CLOSED: 19,
   MASON_BENCH: 20,
   RUNE_FORGE: 21,
+  /** Glazed clay roof tiles: the colourful roofs that make a town read from afar. */
+  ROOF_TILE: 22,
 } as const;
 export type BlockId = (typeof Block)[keyof typeof Block];
 
@@ -48,16 +50,16 @@ const info = (name: string, solid: boolean, opaque: boolean, top: number, side =
 
 export const BLOCKS: Record<number, BlockInfo> = {
   [Block.AIR]: info('Air', false, false, 0),
-  [Block.GRASS]: info('Meadow Grass', true, true, 0x86b84a, 0x79a842, 0x5b3a24, 0xb99760),
-  [Block.SOIL]: info('Rich Soil', true, true, 0x5b3a24),
+  [Block.GRASS]: info('Meadow Grass', true, true, 0x68a83c, 0x5f9a37, 0x6a4529, 0x7a4f32),
+  [Block.SOIL]: info('Rich Soil', true, true, 0x7a5034, 0x734b30, 0x613f28),
   [Block.SANDSTONE]: info('Sandstone', true, true, 0xe2bf86, 0xd8ae72, 0xc49a5e),
-  [Block.STONE]: info('Stone', true, true, 0x8f8a84),
-  [Block.WATER]: info('Water', false, false, 0x4fa3c7),
-  [Block.LOG]: info('Oak Log', true, true, 0xa77b4c, 0x6e4a2b, 0xa77b4c),
-  [Block.LEAVES]: info('Leaves', true, true, 0x4e9a3a),
-  [Block.PLANKS]: info('Planks', true, true, 0xc8955a),
+  [Block.STONE]: info('Stone', true, true, 0xa29c92, 0x948f88, 0x857f78),
+  [Block.WATER]: info('Water', false, false, 0x52b4cf),
+  [Block.LOG]: info('Oak Log', true, true, 0xc09060, 0x74492a, 0xc09060),
+  [Block.LEAVES]: info('Leaves', true, true, 0x4f9b3c, 0x468e36, 0x3c7a30),
+  [Block.PLANKS]: info('Planks', true, true, 0xcf9a5e, 0xc28d55, 0xa8784a),
   [Block.BEDROCK]: info('Bedrock', true, true, 0x3d3a3a),
-  [Block.COBBLE]: info('Cobblestone', true, true, 0x9a948c),
+  [Block.COBBLE]: info('Cobblestone', true, true, 0xa49d92, 0x968f86, 0x857f77),
   [Block.SAND]: info('Sand', true, true, 0xe6d3a0),
   [Block.HEARTH]: info('Town Hearth', true, true, 0x5a4a44, 0x6e5e55, 0x5a4a44),
   [Block.WORKBENCH]: info("Carpenter's Workbench", true, true, 0xc79a5e, 0x7a5230, 0x5e3f24),
@@ -68,6 +70,7 @@ export const BLOCKS: Record<number, BlockInfo> = {
   [Block.GATE_OPEN]: info('Town Gate (open)', false, false, 0x6b4a2c, 0x5a3c22, 0x4a3018),
   [Block.GATE_CLOSED]: info('Town Gate (locked)', true, false, 0x4a3a2c, 0x3e3026, 0x3a2c20),
   [Block.MASON_BENCH]: info("Mason's Workbench", true, true, 0xa9a39a, 0x6f6a63, 0x5d5852),
+  [Block.ROOF_TILE]: info('Roof Tiles', true, true, 0xc4553a, 0xb04a32, 0x8a3a28),
   [Block.RUNE_FORGE]: { ...info('Rune Forge', true, true, 0x3a3440, 0x4a4252, 0x2e2a33), glow: false },
 };
 

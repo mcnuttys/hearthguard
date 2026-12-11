@@ -119,7 +119,7 @@ export class ClientWorld {
     c.dirty = false;
     if (!this.chunks.has(chunkKey(c.cx, c.cy, c.cz))) return;
     this.fillPadded(c);
-    const { opaque, water, glow } = buildChunkMesh(this.padded);
+    const { opaque, water, glow } = buildChunkMesh(this.padded, c.cx * CHUNK_SIZE, c.cy * CHUNK_SIZE, c.cz * CHUNK_SIZE);
     this.disposeMeshes(c);
     const ox = c.cx * CHUNK_SIZE, oy = c.cy * CHUNK_SIZE, oz = c.cz * CHUNK_SIZE;
     if (opaque) {

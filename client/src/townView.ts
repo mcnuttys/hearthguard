@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { glowSprite } from './glow';
 import { Item, cellKey, isTool, type Stockpile, type TownInfo, type WorldItem } from '@hearthguard/shared';
 
 const ITEM_GEOS: Record<number, THREE.BufferGeometry> = {
@@ -47,8 +48,8 @@ export class TownView {
   private stockpile: Stockpile = { wood: 0, stone: 0, iron: 0, mana: 0 };
 
   constructor() {
-    const flameA = new THREE.Mesh(new THREE.ConeGeometry(0.32, 0.9, 6), new THREE.MeshBasicMaterial({ color: 0xff8a2a }));
-    const flameB = new THREE.Mesh(new THREE.ConeGeometry(0.18, 0.6, 6), new THREE.MeshBasicMaterial({ color: 0xffe27a }));
+    const flameA = new THREE.Mesh(new THREE.ConeGeometry(0.32, 0.9, 6), new THREE.MeshBasicMaterial({ color: 0xff8a2a, toneMapped: false }));
+    const flameB = new THREE.Mesh(new THREE.ConeGeometry(0.18, 0.6, 6), new THREE.MeshBasicMaterial({ color: 0xffe27a, toneMapped: false }));
     flameA.position.y = 0.45; flameB.position.y = 0.4;
     flameA.name = 'a'; flameB.name = 'b';
     const stones = new THREE.InstancedMesh(new THREE.BoxGeometry(0.28, 0.22, 0.28), new THREE.MeshLambertMaterial({ color: 0x77706a }), 8);
@@ -56,7 +57,10 @@ export class TownView {
       const a = (i / 8) * Math.PI * 2;
       stones.setMatrixAt(i, new THREE.Matrix4().makeRotationY(a).setPosition(Math.cos(a) * 0.42, 0.11, Math.sin(a) * 0.42));
     }
-    this.fire.add(flameA, flameB, stones, this.fireLight);
+    const halo = glowSprite(0xff9a40, 3.2, 0.55);
+    halo.position.y = 0.55;
+    halo.name = 'halo';
+    this.fire.add(flameA, flameB, stones, this.fireLight, halo);
     this.fireLight.position.y = 1.0;
     this.fire.visible = false;
     this.group.add(this.fire);
@@ -127,6 +131,10 @@ export class TownView {
     const a = this.fire.getObjectByName('a')!, b = this.fire.getObjectByName('b')!;
     const f = 1 + Math.sin(time * 0.013) * 0.08 + Math.sin(time * 0.031) * 0.06;
     a.scale.set(1, f, 1); b.scale.set(1, 2 - f, 1);
+    const halo = this.fire.getObjectByName('halo') as THREE.Sprite;
+    const hs = (2.6 + this.night * 3.2) * (0.94 + f * 0.06);
+    halo.scale.set(hs, hs, 1);
+    (halo.material as THREE.SpriteMaterial).opacity = 0.35 + this.night * 0.45;
     this.fireLight.intensity = (5.5 + Math.sin(time * 0.02) * 0.8 + Math.sin(time * 0.047) * 0.5) * (1 + this.night * 1.6);
     this.fireLight.distance = 16 + this.night * 12;
     this.fireLight.color.setHex(this.night > 0.5 ? 0xff8a30 : 0xff9a40);

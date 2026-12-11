@@ -28,6 +28,8 @@ interface Tree {
   base: number; // y of first trunk block
   trunk: number;
   seed: number;
+  /** 0 round oak, 1 tiered pine, 2 bush, 3 broad old oak. */
+  kind: number;
 }
 
 export class TerrainGenerator {
@@ -141,7 +143,10 @@ export class TerrainGenerator {
       const n = this.column(x + dx, z + dz);
       if (n.top !== c.top || !n.flat) return null;
     }
-    return { x, z, base: c.top + 1, trunk: 4 + Math.floor(hash2(s + 909, gx, gz) * 3), seed: hash2(s + 1001, gx, gz) * 1e9 };
+    const k = hash2(s + 1101, gx, gz);
+    const kind = k < 0.4 ? 0 : k < 0.68 ? 1 : k < 0.84 ? 2 : 3;
+    const trunk = kind === 2 ? 1 : kind === 1 ? 5 + Math.floor(hash2(s + 909, gx, gz) * 3) : 4 + Math.floor(hash2(s + 909, gx, gz) * 3);
+    return { x, z, base: c.top + 1, trunk, seed: hash2(s + 1001, gx, gz) * 1e9, kind };
   }
 
   generateChunk(cx: number, cy: number, cz: number): Uint8Array {
@@ -207,14 +212,19 @@ export class TerrainGenerator {
         const t = this.treeInCell(gx, gz);
         if (!t) continue;
         const topY = t.base + t.trunk - 1;
-        if (topY + 2 < y0 || t.base - 1 > y0 + CHUNK_SIZE) continue;
-        // Stylised rounded canopy: wide lower layers, narrow cap.
-        for (let dy = -2; dy <= 1; dy++) {
-          const r = dy <= -1 ? 2 : 1;
+        if (topY + 3 < y0 || t.base - 1 > y0 + CHUNK_SIZE) continue;
+        // Canopy silhouettes vary by kind so groves read as a mix of shapes: (dy, radius, cut-corner chance) layers.
+        const layers: Array<[number, number, number]> =
+          t.kind === 1 ? [[-4, 2, 0.5], [-3, 1, 0], [-2, 2, 0.9], [-1, 1, 0.3], [0, 1, 1], [1, 0, 0], [2, 0, 0]]
+          : t.kind === 2 ? [[0, 1, 0.5], [1, 1, 1]]
+          : t.kind === 3 ? [[-3, 2, 0.7], [-2, 3, 1], [-1, 3, 1], [0, 2, 0.6], [1, 1, 1]]
+          : [[-2, 2, 0.6], [-1, 2, 0.6], [0, 1, 0], [1, 1, 1]];
+        for (const [dy, r, cut] of layers) {
           for (let dx = -r; dx <= r; dx++) {
             for (let dz = -r; dz <= r; dz++) {
-              const corner = Math.abs(dx) === r && Math.abs(dz) === r;
-              if (corner && (r === 1 ? dy === 1 : hash2(t.seed | 0, dx * 7 + dy, dz * 13) < 0.6)) continue;
+              if (r === 3 && Math.abs(dx) + Math.abs(dz) > 4) continue; // round off the broad layers
+              const corner = r > 0 && Math.abs(dx) === r && Math.abs(dz) === r;
+              if (corner && hash2(t.seed | 0, dx * 7 + dy, dz * 13) < cut) continue;
               set(t.x + dx, topY + dy, t.z + dz, Block.LEAVES, false);
             }
           }

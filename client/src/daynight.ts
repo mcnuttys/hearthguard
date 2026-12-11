@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { DAY_LENGTH_SECONDS, NIGHT_START } from '@hearthguard/shared';
+import type { Sky } from './sky';
 
 const smooth = (a: number, b: number, x: number) => {
   const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
@@ -7,10 +8,13 @@ const smooth = (a: number, b: number, x: number) => {
 };
 
 const C = (hex: number) => new THREE.Color(hex);
-const SKY_DAY = C(0xa8d8f0), SKY_DUSK = C(0xf2a66e), SKY_NIGHT = C(0x0b1228);
-const SUN_DAY = C(0xffe1b0), SUN_DUSK = C(0xff8d48), MOON = C(0x8ea6ff);
-const HEMI_SKY_DAY = C(0xd6ecff), HEMI_SKY_NIGHT = C(0x3a4c7a);
-const HEMI_GROUND_DAY = C(0xb48c62), HEMI_GROUND_NIGHT = C(0x1e1812);
+// Horizon haze doubles as fog colour, so distant hills melt into a warm painted backdrop.
+const SKY_DAY = C(0xe6e2cc), SKY_DUSK = C(0xffa26a), SKY_NIGHT = C(0x1a2444);
+const ZENITH_DAY = C(0x6fb0e2), ZENITH_DUSK = C(0x6a6aa8), ZENITH_NIGHT = C(0x060a1c);
+const SUN_DAY = C(0xffe2b4), SUN_DUSK = C(0xff9050), MOON = C(0x9fb4ff);
+const HEMI_SKY_DAY = C(0xcfe4ff), HEMI_SKY_NIGHT = C(0x34467e);
+const HEMI_GROUND_DAY = C(0xa88660), HEMI_GROUND_NIGHT = C(0x221a14);
+const CLOUD_DAY = C(0xfff6e8), CLOUD_DUSK = C(0xffb48a), CLOUD_NIGHT = C(0x2a3458);
 
 /**
  * Client side of the authoritative day/night clock. The server sends the time of day every few seconds;
@@ -24,6 +28,8 @@ export class DayNight {
   daylight = 1;
   private readonly sky = new THREE.Color();
   private readonly tmp = new THREE.Color();
+  /** Colour clouds glow with (set by apply). */
+  readonly cloud = new THREE.Color();
 
   sync(time: number, dayLength: number, day: number): void {
     // Snap on big differences (debug skips, joins), otherwise ease to avoid a visible pop.
@@ -50,7 +56,7 @@ export class DayNight {
     this.time = (this.time + dt / this.dayLength) % 1;
   }
 
-  apply(scene: THREE.Scene, hemi: THREE.HemisphereLight, sun: THREE.DirectionalLight, sunOffset: THREE.Vector3, zoomFog: number): void {
+  apply(scene: THREE.Scene, hemi: THREE.HemisphereLight, sun: THREE.DirectionalLight, sunOffset: THREE.Vector3, zoomFog: number, sky?: Sky): void {
     const t = this.time;
     const tp = t > 0.9 ? t - 1 : t; // continuous through dawn
     const rise = smooth(-0.04, 0.07, tp);
@@ -63,8 +69,13 @@ export class DayNight {
     (scene.background as THREE.Color).copy(this.sky);
     const fog = scene.fog as THREE.Fog;
     fog.color.copy(this.sky);
-    fog.near = 55 * (0.75 + 0.25 * d) + zoomFog * 0.9;
-    fog.far = 100 * (0.8 + 0.2 * d) + zoomFog * 1.4;
+    fog.near = 48 * (0.75 + 0.25 * d) + zoomFog * 0.9;
+    fog.far = 105 * (0.8 + 0.2 * d) + zoomFog * 1.4;
+    if (sky) {
+      sky.horizon.copy(this.sky);
+      sky.zenith.copy(ZENITH_NIGHT).lerp(ZENITH_DAY, d).lerp(ZENITH_DUSK, warm * 0.7);
+    }
+    this.cloud.copy(CLOUD_NIGHT).lerp(CLOUD_DAY, d).lerp(CLOUD_DUSK, warm * 0.8);
 
     // Sun arcs east to west through the day; at night the same light becomes a cool, dim moon.
     const a = Math.min(1, Math.max(0, tp / NIGHT_START)) * Math.PI;
@@ -73,8 +84,12 @@ export class DayNight {
     sunOffset.copy(moonDir).lerp(sunDir, d);
     this.tmp.copy(SUN_DAY).lerp(SUN_DUSK, warm);
     sun.color.copy(MOON).lerp(this.tmp, d);
-    sun.intensity = 0.5 + 1.8 * d;
-    hemi.intensity = 0.5 + 0.85 * d;
+    sun.intensity = 0.3 + 2.2 * d;
+    hemi.intensity = 0.45 + 0.8 * d;
+    if (sky) {
+      sky.sunDir.copy(sunOffset).normalize();
+      sky.glow.copy(sun.color);
+    }
     hemi.color.copy(HEMI_SKY_NIGHT).lerp(HEMI_SKY_DAY, d).lerp(SUN_DUSK, warm * 0.25);
     hemi.groundColor.copy(HEMI_GROUND_NIGHT).lerp(HEMI_GROUND_DAY, d);
   }
