@@ -57,6 +57,14 @@ export class BlueprintManager {
     return rotateTemplate(base, turns);
   }
 
+  /** Re-create a saved blueprint under its old id (scaffolding is recomputed against the restored world). */
+  restore(id: number, t: BlueprintTemplate, origin: [number, number, number], ownerId: number): void {
+    const keep = this.nextId;
+    this.nextId = id;
+    this.place(t, origin, ownerId);
+    this.nextId = Math.max(keep, id + 1);
+  }
+
   place(t: BlueprintTemplate, origin: [number, number, number], ownerId: number): ActiveBlueprint | string {
     if (this.active.size >= MAX_ACTIVE_BLUEPRINTS) return `Too many active blueprints (max ${MAX_ACTIVE_BLUEPRINTS})`;
     const { width, height, depth } = t.dimensions;

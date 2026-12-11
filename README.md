@@ -3,8 +3,8 @@
 Multiplayer co-op medieval-fantasy voxel colony builder / Action-RTS.
 Three.js client + authoritative Node.js server over raw WebSockets (`ws`).
 
-**Current state: Phase 4 — strategic zoom, Town Bell defence, goblin raids, combat & Hearth revival** (on top of
-Phase 1's networked voxel sandbox, Phase 2's blueprints/scaffolding and Phase 3's pathfinding villagers).
+**Current state: Phase 5 — guild chain, chassis loadouts, deep mining, procedural sound + particles, and world saves**
+(on top of Phase 1's networked voxel sandbox, Phase 2's blueprints, Phase 3's villagers and Phase 4's defence loop).
 
 ## Quick start
 
@@ -27,7 +27,7 @@ npm start          # builds the client, then serves it + the WebSocket from http
 ## Controls
 
 WASD move · Space jump · Shift sprint · Mouse look (click to lock pointer) · Esc release mouse (to use menus)
-Left click dig · Right click place · 1–8 choose block · **Mouse wheel zooms** (see Defence below)
+Left click dig · Right click place · 1–9, 0, -, = choose block · **Mouse wheel zooms** (see Defence below) · **/** commands
 
 **Build Mode (B)**
 - 1–9 pick a preset or saved blueprint · R rotate 90° · Left click place the ghost (green = valid, red = blocked)
@@ -65,6 +65,34 @@ Left click dig · Right click place · 1–8 choose block · **Mouse wheel zooms
   at half HP, or holds E at the Hearth to reforge you there for 10 stone. Alone (or if everyone is down) the Hearth
   recharges you after 15s. HP regenerates after 7s out of combat.
 
+**Guilds, mining & chassis (Phase 5)**
+- Guild chain: **Worker → Carpenter** (Carpenter's Saw) **→ Mason** (Mason's Chisel, 3 Wood + 2 Stone, crafted by a Carpenter)
+  **→ Runesmith** (Runesmith's Hammer, 4 Stone + 2 Mana, crafted by a Mason at a **Mason's Workbench**). Runesmiths work the
+  **Rune Forge**: Knight Plate (Footman → Knight: 110 HP, heavy hits), Archer Bow (Footman → Archer: shoots from 9 voxels),
+  and Chassis Rune-Cores (+1 chassis tier for every Commander, max 3: +15 HP and +10% damage each). F opens any station.
+- A Mason in town unlocks the Mason's Workbench, Reinforced Stone and **Town Gates** on the hotbar; a Runesmith unlocks the
+  Rune Forge. **Gates** are open for Commanders and villagers, goblins will not walk through them and have to smash them
+  (60 HP per voxel), and they **lock solid while the Town Bell rings**. Build a 2-wide, 3-tall gate into a wall gap.
+  Goblins (and villagers) can clamber up 2-voxel ledges, so walls need to be 3+ tall.
+- Cliffs and underground layers hold glowing blue **Mana-Shard veins** (drawn unlit, so they glow at night and in tunnels)
+  and **Iron Ore**. Digging them gives Mana / Iron to the stockpile.
+- **M** Mine mode: drag a box into a hill or the ground; Workers and Masons dig out everything inside (tunnels, quarries),
+  hauling stone, iron and mana home. They never dig the block they stand on and can climb out of 2-deep pits.
+- **V at the Town Hearth (or a Rune Forge)** swaps chassis; each has its own silhouette and rune colour:
+  - **Vanguard-Rig** (cyan, tower shield, spiked pauldrons): 140 HP, takes 20% less damage. **Z** Shield Bash/Cleave stuns
+    and knocks back goblins around you and taunts the band; **T** Warhorn: soldiers within 14 hit 50% harder and faster for 10s.
+  - **Mason-Rig** (amber, hammer on the back): build-beam reaches 18 voxels and builds twice as fast; villagers within 10 build twice as fast.
+  - **Steward-Rig** (green, pack frame with lantern): double resources from digging (and from villagers harvesting near you),
+    loose resources within 6 voxels fly into the stockpile, and all town crafting runs 1.6x faster while a Steward is online.
+- Sound is synthesised in the browser with Web Audio (no audio files): block thuds, chops, pick ticks, the build-beam hum,
+  the bronze Town Bell, sword clangs, goblin squeaks, the Warhorn, promotion fanfares. Voxel debris bursts on digging,
+  dust puffs on placing, hit flashes on combat, golden sparkles on promotions, finished buildings and revives.
+- **Saving:** type **/save** (press `/`) to write the room to disk, **/load** to roll everyone back to the last save.
+  Rooms also autosave every 60s while someone is playing, when they go idle, and when the server is stopped (Ctrl+C / SIGTERM).
+  Saves live in `data/rooms/<room>.json` under the server's working folder (`HEARTHGUARD_DATA` overrides). They hold edited
+  chunks, blueprints, the stockpile, Hearth/stations, villagers (names, guilds, health), items, mine marks, queued orders,
+  the chassis tier and the clock. Untouched terrain regenerates from the seed.
+
 **Build-beam:** hold **E** (nearest blueprint in range) or hold **Left click** on a blueprint hologram.
 Voxels are solidified bottom-to-top, each costs 1 Wood (planks) or 1 Stone (cobblestone) from the shared town stockpile.
 
@@ -85,6 +113,8 @@ npm run e2e        # runs all four browser suites below
 npm run e2e:phase1 # two headless Chrome tabs: same terrain, movement, jump, dig/place sync
 npm run e2e:phase2 # stockpile, custom design + save/refresh/rotate/place, export/import, scaffolding, build-beam
 npm run e2e:phase3 # villagers synced, harvest + haul, saw -> Carpenter promotion + crafting, villagers build via scaffolding
+npm run e2e:phase5 # ore veins, mine designation, full guild chain, gates locking with the bell, chassis swap/abilities,
+                   # Web Audio + particles, /save + server restart restores the kingdom (starts its own server on :8091)
 npm run e2e:phase4 # downed + field revive + hearth reforge, Footman promotion/patrol/rally, strategic zoom + icons + map
                    # rally click, night + raid + pathing, Town Bell shelter, combat, dawn, solo auto-revive
 ```
@@ -103,7 +133,8 @@ shared/   constants, block IDs, chunk math, seeded noise + terraced terrain gene
           voxel physics + raycast, binary/JSON protocol codecs, resources/costs,
           BlueprintTemplate schema + validation + rotation + presets + scaffolding math
 server/   nav.ts (sparse 3D nav graph + bounded A*), town.ts (Hearth, stockpile, workbenches, items, villager AI),
-          defense.ts (day/night clock, raids, Town Bell, Footman patrol/rally, melee, downed/revive),
+          defense.ts (day/night clock, raids, Town Bell, soldiers, gates, melee, chassis abilities, downed/revive),
+          persist.ts (room snapshots on disk),
           ws server, Room manager (?room=xyz, max 4), 20 Hz tick, chunk streaming, edit validation,
           town stockpile, BlueprintManager (placement, overlap checks, scaffolding), build-beam construction
 client/   Vite + Three.js: chunk meshing (face-culled + AO), lighting, follow camera,

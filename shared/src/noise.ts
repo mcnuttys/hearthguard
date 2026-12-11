@@ -46,3 +46,12 @@ export function fbm2(seed: number, x: number, z: number, octaves: number): numbe
   }
   return sum / norm;
 }
+
+/** 3D value noise in [0, 1) (ore veins). */
+export function valueNoise3(seed: number, x: number, y: number, z: number): number {
+  const y0 = Math.floor(y);
+  const ty = smooth(y - y0);
+  const lo = valueNoise2((seed ^ Math.imul(y0, 0x5bd1e995)) | 0, x, z);
+  const hi = valueNoise2((seed ^ Math.imul(y0 + 1, 0x5bd1e995)) | 0, x, z);
+  return lo + (hi - lo) * ty;
+}

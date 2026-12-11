@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { Item, cellKey, type Stockpile, type TownInfo, type WorldItem } from '@hearthguard/shared';
+import { Item, cellKey, isTool, type Stockpile, type TownInfo, type WorldItem } from '@hearthguard/shared';
 
 const ITEM_GEOS: Record<number, THREE.BufferGeometry> = {
   [Item.LOG]: new THREE.BoxGeometry(0.75, 0.26, 0.26),
@@ -7,6 +7,12 @@ const ITEM_GEOS: Record<number, THREE.BufferGeometry> = {
   [Item.PLANK]: new THREE.BoxGeometry(0.7, 0.08, 0.26),
   [Item.CARPENTER_SAW]: new THREE.BoxGeometry(0.62, 0.16, 0.04),
   [Item.FOOTMAN_SWORD]: new THREE.BoxGeometry(0.09, 0.05, 0.85),
+  [Item.IRON]: new THREE.BoxGeometry(0.32, 0.26, 0.3),
+  [Item.MANA_SHARD]: new THREE.OctahedronGeometry(0.2),
+  [Item.MASON_CHISEL]: new THREE.BoxGeometry(0.08, 0.08, 0.5),
+  [Item.RUNESMITH_HAMMER]: new THREE.BoxGeometry(0.3, 0.2, 0.55),
+  [Item.KNIGHT_PLATE]: new THREE.BoxGeometry(0.5, 0.55, 0.25),
+  [Item.ARCHER_BOW]: new THREE.BoxGeometry(0.06, 0.9, 0.1),
 };
 const ITEM_MATS: Record<number, THREE.Material> = {
   [Item.LOG]: new THREE.MeshLambertMaterial({ color: 0x7a5130 }),
@@ -14,6 +20,12 @@ const ITEM_MATS: Record<number, THREE.Material> = {
   [Item.PLANK]: new THREE.MeshLambertMaterial({ color: 0xc8955a }),
   [Item.CARPENTER_SAW]: new THREE.MeshLambertMaterial({ color: 0xd5d8e0, emissive: 0x3a5a80, emissiveIntensity: 0.8 }),
   [Item.FOOTMAN_SWORD]: new THREE.MeshLambertMaterial({ color: 0xe4e8f0, emissive: 0x6a5020, emissiveIntensity: 0.8 }),
+  [Item.IRON]: new THREE.MeshLambertMaterial({ color: 0x9a7f6a }),
+  [Item.MANA_SHARD]: new THREE.MeshBasicMaterial({ color: 0x7ff0ff }),
+  [Item.MASON_CHISEL]: new THREE.MeshLambertMaterial({ color: 0xb9bec5, emissive: 0x404850, emissiveIntensity: 0.8 }),
+  [Item.RUNESMITH_HAMMER]: new THREE.MeshLambertMaterial({ color: 0x6fe0ff, emissive: 0x2a6080, emissiveIntensity: 0.9 }),
+  [Item.KNIGHT_PLATE]: new THREE.MeshLambertMaterial({ color: 0xd6dde6, emissive: 0x404a58, emissiveIntensity: 0.8 }),
+  [Item.ARCHER_BOW]: new THREE.MeshLambertMaterial({ color: 0x8a5a2e, emissive: 0x4a3010, emissiveIntensity: 0.8 }),
 };
 
 /** Town props: hearth fire + light, stockpile piles, dropped items, harvest markers. */
@@ -32,7 +44,7 @@ export class TownView {
   private readonly fireLight = new THREE.PointLight(0xff9a40, 6, 16, 1.6);
   private readonly pileLogs: THREE.InstancedMesh;
   private readonly pileStones: THREE.InstancedMesh;
-  private stockpile: Stockpile = { wood: 0, stone: 0 };
+  private stockpile: Stockpile = { wood: 0, stone: 0, iron: 0, mana: 0 };
 
   constructor() {
     const flameA = new THREE.Mesh(new THREE.ConeGeometry(0.32, 0.9, 6), new THREE.MeshBasicMaterial({ color: 0xff8a2a }));
@@ -148,7 +160,7 @@ export class TownView {
   private animateTools(time: number, all = false): void {
     const m = new THREE.Matrix4();
     for (const [type, mesh] of this.itemMeshes) {
-      const tool = type === Item.CARPENTER_SAW || type === Item.FOOTMAN_SWORD;
+      const tool = isTool(type) || type === Item.MANA_SHARD;
       if (!tool && !all) continue;
       const list = (mesh.userData.list ?? []) as WorldItem[];
       list.forEach((it, i) => {

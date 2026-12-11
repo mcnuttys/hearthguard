@@ -46,9 +46,7 @@ http.on('upgrade', (req, socket, head) => {
   wss.handleUpgrade(req, socket, head, (ws) => {
     let room = rooms.get(roomId);
     if (!room) {
-      room = new Room(roomId, log);
-      rooms.set(roomId, room);
-      log(`room ${roomId}: created (seed ${room.world.seed})`);
+      room = openRoom(roomId);
     }
     if (room.isFull) {
       ws.send(JSON.stringify({ t: 'error', message: `Room "${roomId}" is full (4 Commanders max).` }));
@@ -59,10 +57,33 @@ http.on('upgrade', (req, socket, head) => {
   });
 });
 
-// Drop rooms that have been empty for a while (their edits are lost; persistence is not in Phase 1).
+function openRoom(roomId: string): Room {
+  const room = new Room(roomId, log);
+  rooms.set(roomId, room);
+  log(`room ${roomId}: created (seed ${room.world.seed})`);
+  // /load: drop this instance and let the reconnecting clients rebuild it from disk.
+  room.onReloadRequest = () => {
+    room.stop();
+    rooms.delete(roomId);
+    setTimeout(() => room.kickAll(), 150);
+  };
+  return room;
+}
+
+const saveAll = (why: string) => {
+  for (const room of rooms.values()) {
+    try { room.save(); } catch (e) { log(`room ${room.id}: save on ${why} failed: ${(e as Error).message}`); }
+  }
+};
+for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(sig, () => { log(`${sig}: saving ${rooms.size} room(s) before exit`); saveAll(sig); process.exit(0); });
+}
+
+// Rooms empty for a while are saved to disk and unloaded; the next visitor loads them back.
 setInterval(() => {
   for (const [id, room] of rooms) {
     if (room.size === 0 && Date.now() - room.emptySince > ROOM_IDLE_MS) {
+      try { room.save(); } catch (e) { log(`room ${id}: save failed: ${(e as Error).message}`); }
       room.stop();
       rooms.delete(id);
       log(`room ${id}: closed (idle)`);

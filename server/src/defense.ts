@@ -1,6 +1,8 @@
 import {
   CLEAVE, COMMANDER_STATS, DAY_LENGTH_SECONDS, FOOTMAN_STATS, Item, Job, NIGHT_START, RAIDER_STATS, REVIVE, VANGUARD_AURA,
   VillagerState, isNightTime, raidSize, type ChassisId, type HitEvent, type ServerMessage, type Stockpile,
+  ARCHER_STATS, Block, GATE_HP, KNIGHT_STATS, TOOL_PROMOTION, VANGUARD_RIG, WARHORN, cellKey, commanderOverlapsCell, isSoldier,
+  type UnitStats,
 } from '@hearthguard/shared';
 import { Nav, findPath, type Cell } from './nav';
 import type { Town, Villager } from './town';
@@ -11,7 +13,9 @@ export interface Commander {
   name: string;
   x: number; y: number; z: number; yaw: number;
   hp: number;
+  maxHp: number;
   chassis: ChassisId;
+  warhornReadyAt: number;
   downed: boolean;
   downedAt: number;
   lastDamageAt: number;
@@ -26,6 +30,9 @@ export interface DefenseHost {
   broadcast(msg: ServerMessage): void;
   broadcastStockpile(): void;
   onDowned(c: Commander): void;
+  setBlock(x: number, y: number, z: number, b: number): void;
+  getBlock(x: number, y: number, z: number): number;
+  chassisTier(): number;
   log(msg: string): void;
 }
 
@@ -61,6 +68,10 @@ export class Defense {
   private hits: HitEvent[] = [];
   private readonly lastHurt = new Map<number, number>();
   private readonly patrol = new Map<number, { idx: number; restUntil: number }>();
+  private readonly gateHp = new Map<string, number>();
+  private nextGateSync = 0;
+  /** Soldiers walking to pick up new gear (Knight Plate / Archer Bow): soldier id -> item id. */
+  private readonly gearRun = new Map<number, number>();
 
   constructor(private readonly host: DefenseHost) {
     host.town.control = (v, dt, now) => this.control(v, dt, now);
@@ -91,6 +102,7 @@ export class Defense {
       this.host.broadcast(this.clockMessage());
     }
     this.regen(dt, now);
+    if (now >= this.nextGateSync) { this.nextGateSync = now + 500; this.syncGates(); }
     if (this.hits.length) {
       this.host.broadcast({ t: 'hits', hits: this.hits });
       this.hits = [];
@@ -104,8 +116,7 @@ export class Defense {
 
   private dusk(): void {
     const town = this.host.town;
-    const wealth = this.host.stockpile.wood + this.host.stockpile.stone;
-    const n = raidSize(town.villagers.size, wealth, this.day);
+    const n = raidSize(town.villagers.size, town.wealth, this.day);
     let spawned = 0;
     for (let i = 0; i < n; i++) if (this.spawnRaider(i, n)) spawned++;
     this.raidActive = spawned > 0;
@@ -135,12 +146,13 @@ export class Defense {
       if (y === null) continue;
       const goal = (gx: number, gy: number, gz: number) => Math.abs(gx - hx) <= 3 && Math.abs(gz - hz) <= 3 && Math.abs(gy - hy) <= 2;
       const { path } = findPath(town.nav, [x, y, z], town.hearth, goal, 9000);
-      if (!path) continue;
+      // Walled towns: once most spots have been tried, accept any open ground (the band will lay siege to the gates).
+      if (!path && attempt < 16) continue;
       const id = this.nextRaiderId++;
       const r: Villager = {
         id, name: 'Goblin', job: Job.RAIDER, hp: RAIDER_STATS.maxHp, maxHp: RAIDER_STATS.maxHp, nextAttack: 0, rally: null,
-        patrolIdx: 0, taunt: null, repathAt: 0, sheltered: false, x: x + 0.5, y, z: z + 0.5, yaw: 0, state: VillagerState.MOVING,
-        carried: Item.NONE, task: null, path, pathIdx: 1, want: null, timer: 0, lastProgress: Date.now(), lastPos: [x, y, z],
+        patrolIdx: 0, taunt: null, repathAt: 0, sheltered: false, stunUntil: 0, buffUntil: 0, x: x + 0.5, y, z: z + 0.5, yaw: 0, state: VillagerState.MOVING,
+        carried: Item.NONE, task: null, path: null, pathIdx: 1, want: null, timer: 0, lastProgress: Date.now(), lastPos: [x, y, z],
       };
       town.raiders.set(id, r);
       return true;
@@ -158,7 +170,7 @@ export class Defense {
       const id = this.nextRaiderId++;
       town.raiders.set(id, {
         id, name: 'Goblin', job: Job.RAIDER, hp: RAIDER_STATS.maxHp, maxHp: RAIDER_STATS.maxHp, nextAttack: Date.now() + 1500, rally: null,
-        patrolIdx: 0, taunt: null, repathAt: 0, sheltered: false, x: cx + 0.5, y: cy, z: cz + 0.5, yaw: 0, state: VillagerState.IDLE,
+        patrolIdx: 0, taunt: null, repathAt: 0, sheltered: false, stunUntil: 0, buffUntil: 0, x: cx + 0.5, y: cy, z: cz + 0.5, yaw: 0, state: VillagerState.IDLE,
         carried: Item.NONE, task: null, path: null, pathIdx: 0, want: null, timer: 0, lastProgress: Date.now(), lastPos: [cx, cy, cz],
       });
       this.raidActive = true;
@@ -181,6 +193,7 @@ export class Defense {
     this.alert = on;
     this.host.broadcast({ t: 'bell', alert: on, by });
     this.host.log(`town bell ${on ? 'rung' : 'silenced'} by ${by}`);
+    this.syncGates();
     if (!on) {
       for (const v of this.host.town.villagers.values()) {
         if (v.sheltered) { v.sheltered = false; v.path = null; v.want = null; v.state = VillagerState.IDLE; }
@@ -188,17 +201,34 @@ export class Defense {
     }
   }
 
+  /** Town Gates lock while the bell rings and open again after. A gate cell someone is standing in waits. */
+  private syncGates(): void {
+    const town = this.host.town;
+    const want = this.alert ? Block.GATE_CLOSED : Block.GATE_OPEN;
+    const get = this.host.getBlock;
+    for (const k of [...town.gates]) {
+      const [x, y, z] = k.split(',').map(Number) as Cell;
+      if (get(x, y, z) === want) continue;
+      if (want === Block.GATE_CLOSED) {
+        const occupied = this.host.commanders().some((c) => commanderOverlapsCell(c, x, y, z))
+          || [...town.villagers.values(), ...town.raiders.values()].some((v) => commanderOverlapsCell(v, x, y, z));
+        if (occupied) continue;
+      }
+      this.host.setBlock(x, y, z, want);
+    }
+  }
+
   // ---------------------------------------------------------------- unit control
 
   private control(v: Villager, dt: number, now: number): boolean {
     if (v.job === Job.RAIDER) { this.raider(v, dt, now); return true; }
-    if (v.job === Job.FOOTMAN) { this.footman(v, dt, now); return true; }
+    if (isSoldier(v.job)) { this.footman(v, dt, now); return true; }
     if (this.alert) { this.shelter(v, dt, now); return true; }
     return false;
   }
 
   /** Walk toward (tx,ty,tz) on the nav graph, re-planning as the target moves. Returns true when within radius. */
-  private moveTo(v: Villager, tx: number, ty: number, tz: number, radius: number, dt: number, now: number): boolean {
+  private moveTo(v: Villager, tx: number, ty: number, tz: number, radius: number, dt: number, now: number, onFail?: () => void): boolean {
     if (Math.hypot(tx - v.x, tz - v.z) <= radius && Math.abs(ty - v.y) < 2.5) { v.path = null; return true; }
     if (v.path) {
       const end = v.path[v.path.length - 1]!;
@@ -216,7 +246,9 @@ export class Defense {
       v.want = {
         target: [Math.floor(tx), Math.floor(ty), Math.floor(tz)],
         goal: (x, y, z) => (x + 0.5 - tx) ** 2 + (z + 0.5 - tz) ** 2 <= r2 && Math.abs(y - ty) < 2.5,
-        onFail: () => { v.repathAt = Date.now() + 2500; },
+        onFail: () => { v.repathAt = Date.now() + 2500; onFail?.(); },
+        // Goblins never walk through a Town Gate: they have to smash it.
+        ...(v.job === Job.RAIDER ? { avoid: (x: number, y: number, z: number) => this.host.town.gates.has(cellKey(x, y, z)) } : {}),
       };
     }
     return false;
@@ -252,7 +284,14 @@ export class Defense {
       const d = Math.min(Math.hypot(r.x - v.x, r.z - v.z), Math.hypot(r.x - anchor[0], r.z - anchor[2]));
       if (d < reach && d < best) { best = d; foe = r; }
     }
-    if (foe) return this.fight(v, { kind: 'v', v: foe }, FOOTMAN_STATS.damage * this.auraMult(v, 'damage'), FOOTMAN_STATS.range, FOOTMAN_STATS.cooldown, dt, now);
+    const st = soldierStats(v.job);
+    const horn = v.buffUntil > now;
+    if (foe) {
+      this.gearRun.delete(v.id);
+      return this.fight(v, { kind: 'v', v: foe }, st.damage * this.auraMult(v, 'damage') * (horn ? WARHORN.damageMult : 1), st.range, st.cooldown * (horn ? WARHORN.cooldownMult : 1), dt, now);
+    }
+    // Peace-time: a Footman fetches new gear from the Rune Forge (Knight Plate / Archer Bow).
+    if (v.job === Job.FOOTMAN && !this.alert && this.fetchGear(v, dt, now)) return;
 
     if (v.rally && 'by' in v.rally) {
       const c = this.host.commanders().find((c) => c.id === (v.rally as { by: number }).by);
@@ -284,6 +323,29 @@ export class Defense {
     }
   }
 
+  private fetchGear(v: Villager, dt: number, now: number): boolean {
+    const town = this.host.town;
+    let id = this.gearRun.get(v.id);
+    let it = id !== undefined ? town.items.get(id) : undefined;
+    if (!it) {
+      this.gearRun.delete(v.id);
+      for (const cand of town.items.values()) {
+        if (TOOL_PROMOTION[cand.item]?.from.includes(Job.FOOTMAN) && town.claimItem(cand.id, v)) { it = cand; break; }
+      }
+      if (!it) return false;
+      id = it.id;
+      this.gearRun.set(v.id, id);
+    }
+    if (this.moveTo(v, it.x, it.y, it.z, 1.4, dt, now, () => { this.gearRun.delete(v.id); town.releaseClaims(v); })) {
+      const promo = TOOL_PROMOTION[it.item]!;
+      town.removeItem(it.id);
+      town.releaseClaims(v);
+      this.gearRun.delete(v.id);
+      town.promote(v, promo.job, it.item);
+    }
+    return true;
+  }
+
   /** Where a footman considers "home": its rally commander, its hold point, or the hearth. */
   private anchorOf(v: Villager): [number, number, number] {
     if (v.rally && 'by' in v.rally) {
@@ -305,8 +367,49 @@ export class Defense {
   }
 
   private raider(r: Villager, dt: number, now: number): void {
+    if (r.stunUntil > now) { r.path = null; r.state = VillagerState.IDLE; return; }
     const target = this.pickRaiderTarget(r, now);
+    // Siege: no way into town except through a gate, so smash the nearest one.
+    if (target.kind === 'hearth' && r.patrolIdx > 0 && this.host.town.gates.size > 0) return this.siege(r, dt, now);
     this.fight(r, target, RAIDER_STATS.damage, RAIDER_STATS.range, RAIDER_STATS.cooldown, dt, now);
+  }
+
+  private siege(r: Villager, dt: number, now: number): void {
+    const town = this.host.town;
+    let best: Cell | null = null, bd = Infinity;
+    for (const k of town.gates) {
+      const c = k.split(',').map(Number) as Cell;
+      const d = Math.hypot(c[0] + 0.5 - r.x, c[2] + 0.5 - r.z) + Math.abs(c[1] - r.y) * 2;
+      if (d < bd) { bd = d; best = c; }
+    }
+    if (!best) { r.patrolIdx = 0; return; }
+    const [gx, gy, gz] = best;
+    if (bd <= 1.9) {
+      r.path = null;
+      this.face(r, gx + 0.5, gz + 0.5);
+      r.state = VillagerState.FIGHTING;
+      if (now < r.nextAttack) return;
+      r.nextAttack = now + RAIDER_STATS.cooldown * 1000;
+      this.damageGate(best, RAIDER_STATS.damage);
+      return;
+    }
+    this.moveTo(r, gx + 0.5, gy, gz + 0.5, 1.6, dt, now, () => { r.patrolIdx = 0; });
+  }
+
+  /** A blow against a gate voxel; when it breaks, the whole gate column it belongs to falls. */
+  private damageGate(c: Cell, amount: number): void {
+    const k = cellKey(...c);
+    const hp = (this.gateHp.get(k) ?? GATE_HP) - amount;
+    this.hits.push({ kind: 'g', id: 0, amount, x: c[0] + 0.5, y: c[1] + 1, z: c[2] + 0.5, killed: hp <= 0 });
+    if (hp > 0) { this.gateHp.set(k, hp); return; }
+    this.gateHp.delete(k);
+    const town = this.host.town;
+    for (let dy = -3; dy <= 3; dy++) {
+      const kk = cellKey(c[0], c[1] + dy, c[2]);
+      if (town.gates.has(kk)) { this.gateHp.delete(kk); this.host.setBlock(c[0], c[1] + dy, c[2], Block.AIR); }
+    }
+    this.host.broadcast({ t: 'notice', code: 'TOWN', message: 'Goblins smashed through a Town Gate!' });
+    this.host.log('goblins broke a gate');
   }
 
   private pickRaiderTarget(r: Villager, now: number): Target {
@@ -337,18 +440,19 @@ export class Defense {
     else if (t.kind === 'v') { tx = t.v.x; ty = t.v.y; tz = t.v.z; }
     else { const h = this.host.town.hearth; tx = h[0] + 0.5; ty = h[1]; tz = h[2] + 0.5; range = 1.9; }
     const d = Math.hypot(tx - u.x, tz - u.z);
-    if (d <= range && Math.abs(ty - u.y) < 1.8) {
+    if (d <= range && Math.abs(ty - u.y) < (range > 4 ? 5 : 1.8)) {
       u.path = null;
       this.face(u, tx, tz);
       u.state = VillagerState.FIGHTING;
       if (now < u.nextAttack) return;
       u.nextAttack = now + cooldown * 1000;
+      const ranged = range > 4;
       if (t.kind === 'c') this.damageCommander(t.c, damage, now);
-      else if (t.kind === 'v') this.damageUnit(t.v, damage, now, u);
+      else if (t.kind === 'v') this.damageUnit(t.v, damage, now, u, ranged ? [u.x, u.y + 1.3, u.z] : undefined);
       else this.plunder(u);
       return;
     }
-    this.moveTo(u, tx, ty, tz, Math.max(0.9, range - 0.4), dt, now);
+    this.moveTo(u, tx, ty, tz, Math.max(0.9, range - 0.4), dt, now, u.job === Job.RAIDER && t.kind === 'hearth' ? () => { u.patrolIdx = 1; } : undefined);
   }
 
   /** A goblin at the hearth steals from the stockpile, and drops the loot if it is killed. */
@@ -368,7 +472,7 @@ export class Defense {
 
   damageCommander(c: Commander, amount: number, now: number): void {
     if (c.downed) return;
-    const dmg = Math.max(1, Math.round(amount));
+    const dmg = Math.max(1, Math.round(amount * (c.chassis === 'vanguard' ? VANGUARD_RIG.damageTakenMult : 1)));
     c.hp = Math.max(0, c.hp - dmg);
     c.lastDamageAt = now;
     this.hits.push({ kind: 'c', id: c.id, amount: dmg, x: c.x, y: c.y + 1.9, z: c.z, killed: c.hp <= 0 });
@@ -381,16 +485,16 @@ export class Defense {
     }
   }
 
-  damageUnit(v: Villager, amount: number, now: number, attacker?: Villager | Commander): void {
+  damageUnit(v: Villager, amount: number, now: number, attacker?: Villager | Commander, from?: [number, number, number]): void {
     const town = this.host.town;
     const isRaider = v.job === Job.RAIDER;
     const dmg = Math.max(1, Math.round(amount * (isRaider ? 1 : this.auraMult(v, 'taken'))));
     v.hp = Math.max(0, v.hp - dmg);
     this.lastHurt.set(v.id, now);
-    this.hits.push({ kind: isRaider ? 'r' : 'v', id: v.id, amount: dmg, x: v.x, y: v.y + 1.6, z: v.z, killed: v.hp <= 0 });
+    this.hits.push({ kind: isRaider ? 'r' : 'v', id: v.id, amount: dmg, x: v.x, y: v.y + 1.6, z: v.z, killed: v.hp <= 0, ...(from ? { from } : {}) });
     if (v.hp > 0) {
       // Footmen fight back; workers bolt for the hearth.
-      if (!isRaider && v.job !== Job.FOOTMAN && attacker && 'job' in attacker && !this.alert && v.task) town.endTask(v);
+      if (!isRaider && !isSoldier(v.job) && attacker && 'job' in attacker && !this.alert && v.task) town.endTask(v);
       return;
     }
     if (isRaider) {
@@ -406,6 +510,7 @@ export class Defense {
       town.endTask(v);
       town.villagers.delete(v.id);
       this.patrol.delete(v.id);
+      this.gearRun.delete(v.id);
       this.host.broadcast({ t: 'villagerDied', id: v.id, name: v.name });
       this.host.log(`${v.name} was killed by raiders`);
     }
@@ -413,7 +518,7 @@ export class Defense {
 
   private regen(dt: number, now: number): void {
     for (const c of this.host.commanders()) {
-      if (!c.downed && c.hp < COMMANDER_STATS.maxHp && now - c.lastDamageAt > REGEN_DELAY_MS) c.hp = Math.min(COMMANDER_STATS.maxHp, c.hp + 4 * dt);
+      if (!c.downed && c.hp < c.maxHp && now - c.lastDamageAt > REGEN_DELAY_MS) c.hp = Math.min(c.maxHp, c.hp + 4 * dt);
     }
     for (const v of this.host.town.villagers.values()) {
       if (v.hp < v.maxHp && now - (this.lastHurt.get(v.id) ?? 0) > REGEN_DELAY_MS) v.hp = Math.min(v.maxHp, v.hp + 1.5 * dt);
@@ -443,11 +548,11 @@ export class Defense {
     }
     c.nextAttackAt = now + COMMANDER_STATS.cooldown * 1000;
     if (!target) return false;
-    this.damageUnit(target, COMMANDER_STATS.damage, now, c);
+    this.damageUnit(target, COMMANDER_STATS.damage * (1 + 0.1 * this.host.chassisTier()), now, c);
     return true;
   }
 
-  /** Vanguard Cleave: hits every raider around the Commander and taunts the rest of the band. */
+  /** Vanguard Shield Bash / Cleave: hits, stuns and knocks back every goblin around the Commander and taunts the rest of the band. */
   cleave(c: Commander, now: number): string | null {
     if (c.downed) return null;
     if (c.chassis !== 'vanguard') return 'Cleave and Taunt need the Vanguard-Rig chassis (press C to switch).';
@@ -456,15 +561,47 @@ export class Defense {
     for (const r of [...this.host.town.raiders.values()]) {
       const d = Math.hypot(r.x - c.x, r.z - c.z);
       if (d <= CLEAVE.tauntRadius) r.taunt = { by: c.id, until: now + CLEAVE.tauntSeconds * 1000 };
-      if (d <= CLEAVE.radius && Math.abs(r.y - c.y) < 2.5) this.damageUnit(r, CLEAVE.damage, now, c);
+      if (d <= CLEAVE.radius && Math.abs(r.y - c.y) < 2.5) {
+        r.stunUntil = now + VANGUARD_RIG.stunSeconds * 1000;
+        this.knockback(r, c, VANGUARD_RIG.knockback);
+        this.damageUnit(r, CLEAVE.damage * (1 + 0.1 * this.host.chassisTier()), now, c);
+      }
     }
     this.hits.push({ kind: 'c', id: c.id, amount: 0, x: c.x, y: c.y + 0.2, z: c.z });
     return null;
   }
 
+  /** Shove a goblin away from the Commander, stopping at the last walkable cell. */
+  private knockback(r: Villager, c: Commander, dist: number): void {
+    const nav = this.host.town.nav;
+    const dx = r.x - c.x, dz = r.z - c.z, d = Math.hypot(dx, dz) || 1;
+    let bx = r.x, bz = r.z;
+    for (let s = 0.5; s <= dist; s += 0.5) {
+      const nx = r.x + (dx / d) * s, nz = r.z + (dz / d) * s;
+      if (!nav.node(Math.floor(nx), Math.round(r.y), Math.floor(nz))) break;
+      bx = nx; bz = nz;
+    }
+    r.x = bx; r.z = bz; r.path = null;
+  }
+
+  /** Vanguard Warhorn: soldiers nearby fight harder and faster for a while. Returns buffed ids, or null on cooldown. */
+  warhorn(c: Commander, now: number): number[] | string | null {
+    if (c.downed) return null;
+    if (c.chassis !== 'vanguard') return 'The Warhorn needs the Vanguard-Rig chassis.';
+    if (now < c.warhornReadyAt) return null;
+    c.warhornReadyAt = now + WARHORN.cooldown * 1000;
+    const ids: number[] = [];
+    for (const v of this.host.town.villagers.values()) {
+      if (!isSoldier(v.job) || Math.hypot(v.x - c.x, v.z - c.z) > WARHORN.radius) continue;
+      v.buffUntil = now + WARHORN.seconds * 1000;
+      ids.push(v.id);
+    }
+    return ids;
+  }
+
   /** F: toggle nearby Footmen following this Commander. Returns the ids now following. */
   rally(c: Commander): number[] {
-    const fm = [...this.host.town.villagers.values()].filter((v) => v.job === Job.FOOTMAN);
+    const fm = [...this.host.town.villagers.values()].filter((v) => isSoldier(v.job));
     const mine = fm.filter((v) => v.rally && 'by' in v.rally && v.rally.by === c.id);
     if (mine.length > 0) {
       for (const v of mine) { v.rally = null; v.path = null; }
@@ -482,7 +619,7 @@ export class Defense {
     const gy = this.groundAt(fx, Math.floor(y), fz, 6);
     if (gy === null) return 'Footmen cannot stand there.';
     const point: Cell = [fx, gy, fz];
-    const fm = [...this.host.town.villagers.values()].filter((v) => v.job === Job.FOOTMAN);
+    const fm = [...this.host.town.villagers.values()].filter((v) => isSoldier(v.job));
     let mine = fm.filter((v) => v.rally && 'by' in v.rally && v.rally.by === c.id);
     if (mine.length === 0) mine = fm.filter((v) => !v.rally || 'point' in v.rally);
     if (mine.length === 0) return 'The town has no Footmen yet. Craft a Footman Sword at the workbench.';
@@ -494,5 +631,7 @@ export class Defense {
     return this.raidActive;
   }
 }
+
+const soldierStats = (job: number): UnitStats => (job === Job.KNIGHT ? KNIGHT_STATS : job === Job.ARCHER ? ARCHER_STATS : FOOTMAN_STATS);
 
 export { REVIVE, NIGHT_START };

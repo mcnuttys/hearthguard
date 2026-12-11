@@ -3,15 +3,19 @@ import {
   BEAM_RANGE, BLOCKS, BLOCK_COST, Block, HARVEST_YIELD, RECIPES, type CraftOrder, type RecipeId, PLACEABLE, PLAYER_EYE, REACH, TICK_MS, commanderOverlapsCell, isDiggable, isReplaceable,
   isSolid, raycastVoxels, sanitizeRoom, type PlayerInfo, type ServerMessage, type Stockpile, type VoxelHit,
   CHASSIS_INFO, CHASSIS_LIST, CLEAVE, COMMANDER_STATS, CommanderState, Job, REVIVE, type ChassisId,
+  CHASSIS_SWAP_RANGE, JOB_NAMES, MINE_YIELD, RESOURCE_LIST, STATION_NAME, WARHORN, commanderMaxHp, isGate, stationOf,
+  type StationKind,
 } from '@hearthguard/shared';
 import { DayNight } from './daynight';
+import { Sfx } from './audio';
+import { Particles } from './particles';
 import { ScreenLayer } from './screenLayer';
 import { BeamRenderer } from './beam';
 import { BlueprintView } from './blueprintView';
 import { BuildController } from './build';
 import { TownView } from './townView';
 import { VillagerRenderer } from './villagers';
-import { animateCommander, createCommanderMesh, type CommanderMesh } from './commander';
+import { animateCommander, createCommanderMesh, setChassis, type CommanderMesh } from './commander';
 import { Connection } from './net';
 import { FollowCamera, LocalCommander, commanderChunkReady, type InputState } from './player';
 import { RemoteCommanders } from './remote';
@@ -70,6 +74,20 @@ scene.add(villagers.group);
 const townView = new TownView();
 scene.add(townView.group);
 const dayNight = new DayNight();
+const sfx = new Sfx();
+const particles = new Particles();
+scene.add(particles.group);
+/** Arrow tracers from Archers. */
+const arrows: Array<{ line: THREE.Line; born: number }> = [];
+const arrowMat = new THREE.LineBasicMaterial({ color: 0xfff0c0 });
+function arrow(from: [number, number, number], to: [number, number, number]): void {
+  const geo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(...from), new THREE.Vector3(...to)]);
+  const line = new THREE.Line(geo, arrowMat);
+  scene.add(line);
+  arrows.push({ line, born: performance.now() });
+}
+let townTier = 0;
+const selfMaxHp = () => commanderMaxHp((selfInfo?.chassis ?? 'vanguard') as ChassisId, townTier);
 const layer = new ScreenLayer(camera);
 // Cleave shockwave rings.
 const shockwaves: Array<{ mesh: THREE.Mesh; born: number }> = [];
@@ -150,12 +168,14 @@ function toast(msg: string, kind: 'info' | 'warn' = 'info'): void {
   clearTimeout(toastTimers.get(el));
   toastTimers.set(el, window.setTimeout(() => { el.style.opacity = '0'; setTimeout(() => el.remove(), 400); }, 2600));
 }
-const stockpile: Stockpile = { wood: 0, stone: 0 };
+const stockpile: Stockpile = { wood: 0, stone: 0, iron: 0, mana: 0 };
 const renderStockpile = (s: Stockpile) => {
   Object.assign(stockpile, s);
   townView.setStockpile(s);
   $('res-wood').textContent = String(s.wood);
   $('res-stone').textContent = String(s.stone);
+  $('res-iron').textContent = String(s.iron);
+  $('res-mana').textContent = String(s.mana);
 };
 const flashResource = (r: string) => {
   const el = $(`res-${r}`).parentElement!;
@@ -173,6 +193,8 @@ const net = new Connection(room, params.get('name'), {
         renderCombatHud();
         me.pos.set(...msg.spawn);
         meMesh = createCommanderMesh(msg.color);
+        setChassis(meMesh, selfInfo.chassis);
+        townTier = msg.town.chassisTier ?? 0;
         scene.add(meMesh.root);
         for (const p of msg.players) remotes.add(p);
         renderPlayers();
@@ -196,10 +218,13 @@ const net = new Connection(room, params.get('name'), {
         beams.remove(msg.id);
         renderPlayers();
         break;
-      case 'block':
+      case 'block': {
+        const before = world.getBlock(msg.x, msg.y, msg.z);
         world.setBlock(msg.x, msg.y, msg.z, msg.b);
         blueprints.onBlockChanged(msg.x, msg.y, msg.z);
+        blockFx(msg.x, msg.y, msg.z, before, msg.b, msg.by);
         break;
+      }
       case 'stockpile':
         renderStockpile(msg.stockpile);
         break;
@@ -210,7 +235,12 @@ const net = new Connection(room, params.get('name'), {
       case 'blueprintCompleted': {
         const bp = blueprints.get(msg.id);
         blueprints.remove(msg.id);
-        if (bp) toast(`"${bp.template.name}" is complete! Scaffolding cleared.`);
+        if (bp) {
+          toast(`"${bp.template.name}" is complete! Scaffolding cleared.`);
+          const d = bp.template.dimensions, o = bp.origin;
+          particles.sparkles(o[0] + d.width / 2, o[1] + d.height, o[2] + d.depth / 2, 60, 0xffd45a, Math.max(d.width, d.depth) / 2);
+          sfx.play('complete', { x: o[0], y: o[1], z: o[2] });
+        }
         break;
       }
       case 'blueprintCancelled':
@@ -226,11 +256,20 @@ const net = new Connection(room, params.get('name'), {
         toast(`A new settler, ${msg.villager.name}, has arrived at the Hearth.`);
         renderPlayers();
         break;
-      case 'villagerPromoted':
+      case 'villagerPromoted': {
         villagers.promote(msg.id, msg.job);
-        toast(msg.job === Job.FOOTMAN ? `${msg.name} took up a Footman Sword and now guards the town!` : `${msg.name} picked up a Carpenter's Saw and is now a Carpenter!`);
+        const PROMO: Record<number, string> = {
+          [Job.CARPENTER]: "picked up a Carpenter's Saw and is now a Carpenter!", [Job.FOOTMAN]: 'took up a Footman Sword and now guards the town!',
+          [Job.MASON]: "took up a Mason's Chisel: the town can now build gates, reinforced stone and a Mason's Workbench!",
+          [Job.RUNESMITH]: "took up a Runesmith's Hammer: the town can now build a Rune Forge!",
+          [Job.KNIGHT]: 'donned Knight Plate!', [Job.ARCHER]: 'strung an Archer Bow!',
+        };
+        toast(`${msg.name} ${PROMO[msg.job] ?? `is now a ${JOB_NAMES[msg.job]}`}`);
+        const u = villagers.units().find((x) => x.id === msg.id);
+        if (u) { particles.sparkles(u.pos.x, u.pos.y + 0.5, u.pos.z, 36); sfx.play('fanfare', u.pos); }
         renderPlayers();
         break;
+      }
       case 'villagerDied':
         villagers.remove(msg.id);
         toast(`${msg.name} was slain by raiders.`, 'warn');
@@ -246,6 +285,7 @@ const net = new Connection(room, params.get('name'), {
       }
       case 'bell':
         bellAlert = msg.alert;
+        sfx.play('bell');
         $('bell-btn').classList.toggle('alert', msg.alert);
         $('bell-btn').innerHTML = msg.alert ? '🔔 Bell ringing · <span class="dim">G to stand down</span>' : '🔔 Ring Town Bell <span class="dim">G</span>';
         toast(msg.alert ? `${msg.by} rang the Town Bell! Villagers are sheltering at the Hearth.` : `${msg.by}: all clear, back to work.`, msg.alert ? 'warn' : 'info');
@@ -260,11 +300,22 @@ const net = new Connection(room, params.get('name'), {
         break;
       case 'hits':
         for (const h of msg.hits) {
+          const at = { x: h.x, y: h.y, z: h.z };
           if (h.amount === 0) {
-            if (h.kind === 'c') shockwave(h.x, h.y, h.z);
+            if (h.kind === 'c') { shockwave(h.x, h.y, h.z); sfx.play('bash', at); }
             else layer.float('Plunder!', 'info', h.x, h.y, h.z, 1100);
             continue;
           }
+          if (h.from) { arrow(h.from, [h.x, h.y - 0.4, h.z]); sfx.play('arrow', at); }
+          if (h.kind === 'g') {
+            particles.debris(h.x - 0.5, h.y - 1, h.z - 0.5, 0x6b4a2c, h.killed ? 30 : 6);
+            sfx.play(h.killed ? 'gateSlam' : 'thudWood', at);
+            layer.float(String(h.amount), 'info', h.x, h.y, h.z);
+            continue;
+          }
+          particles.hit(h.x, h.y - 0.4, h.z, h.kind === 'r' ? 0x9fe060 : 0xff5a3a);
+          sfx.play(h.kind === 'c' && h.id === selfId ? 'hurt' : h.kind === 'r' ? 'clang' : 'hit', at, h.kind === 'r' ? 0.8 : 1);
+          if (h.killed && h.kind === 'r') sfx.play('goblin', at);
           layer.float(h.killed && h.kind === 'r' ? `${h.amount} ✖` : String(h.amount), h.kind, h.x, h.y, h.z);
           if (h.kind === 'c' && h.id === selfId) hurtFlash = 1;
         }
@@ -274,14 +325,20 @@ const net = new Connection(room, params.get('name'), {
         else toast(`${msg.name} is down! Hold E beside them, or reforge them at the Hearth (${REVIVE.hearthStoneCost} stone).`, 'warn');
         break;
       case 'revived':
+        particles.sparkles(msg.x, msg.y + 0.3, msg.z, 40, 0x7ff6ff);
+        sfx.play('revive', msg);
         if (msg.id === selfId) {
           selfDowned = false;
-          selfHp = COMMANDER_STATS.maxHp * REVIVE.reviveHpFraction;
+          selfHp = selfMaxHp() * REVIVE.reviveHpFraction;
           toast(msg.hearth ? `Reforged at the Town Hearth by ${msg.by}.` : `${msg.by} brought you back online!`);
         } else toast(`${msg.name} is back in the fight (revived by ${msg.by}).`);
         break;
       case 'chassis':
-        if (msg.id === selfId && selfInfo) { selfInfo.chassis = msg.chassis; renderCombatHud(); toast(`Chassis: ${CHASSIS_INFO[msg.chassis].name}. ${CHASSIS_INFO[msg.chassis].blurb}`); }
+        if (msg.id === selfId && selfInfo) {
+          selfInfo.chassis = msg.chassis;
+          if (meMesh) setChassis(meMesh, msg.chassis);
+          particles.sparkles(me.pos.x, me.pos.y + 0.5, me.pos.z, 30, CHASSIS_INFO[msg.chassis].rune);
+          renderCombatHud(); toast(`Chassis: ${CHASSIS_INFO[msg.chassis].name}. ${CHASSIS_INFO[msg.chassis].blurb}`); }
         else remotes.setChassis(msg.id, msg.chassis);
         break;
       case 'rally':
@@ -293,7 +350,22 @@ const net = new Connection(room, params.get('name'), {
         }
         break;
       case 'cooldown':
-        cleaveReadyAt = performance.now() + msg.readyIn;
+        if (msg.ability === 'warhorn') hornReadyAt = performance.now() + msg.readyIn;
+        else cleaveReadyAt = performance.now() + msg.readyIn;
+        break;
+      case 'warhorn': {
+        sfx.play('horn', msg);
+        shockwave(msg.x, msg.y, msg.z);
+        for (const id of msg.ids) { const u = villagers.units().find((x) => x.id === id); if (u) particles.sparkles(u.pos.x, u.pos.y + 1, u.pos.z, 10, 0xff9a40, 0.4); }
+        if (msg.by === selfId) toast(msg.ids.length ? `Warhorn! ${msg.ids.length} soldier${msg.ids.length > 1 ? 's' : ''} fight harder for ${WARHORN.seconds}s.` : 'Warhorn sounded, but no soldiers were near.');
+        break;
+      }
+      case 'saved':
+        toast(msg.message, msg.ok ? 'info' : 'warn');
+        break;
+      case 'reload':
+        toast(msg.message, 'warn');
+        setTimeout(() => location.reload(), 900);
         break;
       case 'items':
         townView.setItems(msg.added, msg.removed);
@@ -306,6 +378,8 @@ const net = new Connection(room, params.get('name'), {
         renderCraftPanel();
         break;
       case 'town':
+        if ((msg.town.chassisTier ?? 0) > townTier) { particles.sparkles(me.pos.x, me.pos.y + 0.5, me.pos.z, 40, 0x7ff6ff); sfx.play('fanfare'); }
+        townTier = msg.town.chassisTier ?? 0;
         townView.setTown(msg.town);
         break;
       case 'notice':
@@ -327,7 +401,7 @@ const net = new Connection(room, params.get('name'), {
     remotes.ingest(tick, entities);
     const mine = entities.find((e) => e.id === selfId);
     if (mine) {
-      selfHp = mine.hp * COMMANDER_STATS.maxHp;
+      selfHp = mine.hp * selfMaxHp();
       selfDowned = mine.state === CommanderState.Downed;
     }
   },
@@ -340,7 +414,8 @@ const net = new Connection(room, params.get('name'), {
 });
 
 // ---------- combat & defence HUD ----------
-let selfHp: number = COMMANDER_STATS.maxHp;
+let selfHp: number = 140;
+let hornReadyAt = 0;
 let selfDowned = false;
 let downedSince = 0;
 let bellAlert = false;
@@ -361,11 +436,27 @@ function banner(text: string, danger = false): void {
 function renderCombatHud(): void {
   const c = selfInfo?.chassis ?? 'vanguard';
   $('chassis-badge').textContent = CHASSIS_INFO[c].badge;
-  $('chassis-name').textContent = `${CHASSIS_INFO[c].name} · V to switch chassis`;
+  $('chassis-name').textContent = `${CHASSIS_INFO[c].name}${townTier ? ` · tier ${townTier}` : ''} · V at the Hearth to swap`;
   $('chassis-name').title = CHASSIS_INFO[c].blurb;
   $('ab-cleave').classList.toggle('off', c !== 'vanguard');
+  $('ab-horn').classList.toggle('off', c !== 'vanguard');
+  $('chassis-badge').style.background = `#${CHASSIS_INFO[c].rune.toString(16).padStart(6, '0')}`;
+}
+/** The chassis bay: the Town Hearth or a Rune Forge, within reach. */
+function atChassisBay(): boolean {
+  const t = townView.town;
+  if (!t) return false;
+  const bays = [t.hearth, ...(t.stations ?? []).filter((s) => s.kind === 'forge').map((s) => s.at)];
+  return bays.some((b) => Math.hypot(b[0] + 0.5 - me.pos.x, b[2] + 0.5 - me.pos.z) <= CHASSIS_SWAP_RANGE);
+}
+function warhorn(): void {
+  if (selfDowned) return;
+  if (selfInfo?.chassis !== 'vanguard') { toast('The Warhorn needs the Vanguard-Rig chassis.', 'warn'); return; }
+  if (performance.now() < hornReadyAt) return;
+  net.send({ t: 'warhorn' });
 }
 function cycleChassis(): void {
+  if (!atChassisBay()) { toast('Swap chassis at the Town Hearth or a Rune Forge (V).', 'warn'); return; }
   const c = selfInfo?.chassis ?? 'vanguard';
   const next = CHASSIS_LIST[(CHASSIS_LIST.indexOf(c) + 1) % CHASSIS_LIST.length]! as ChassisId;
   net.send({ t: 'chassis', chassis: next });
@@ -418,14 +509,34 @@ function reviveContext(): { label: string } | null {
   return null;
 }
 
+/** Particles and sound for a confirmed block change near us. */
+function blockFx(x: number, y: number, z: number, before: number, after: number, by: number): void {
+  const at = { x: x + 0.5, y: y + 0.5, z: z + 0.5 };
+  if (Math.hypot(at.x - me.pos.x, at.z - me.pos.z) > 48) return;
+  const info = BLOCKS[after === Block.AIR ? before : after];
+  if (!info) return;
+  if (after === Block.AIR && before !== Block.AIR) {
+    if (by === selfId) return; // our own digs already played locally
+    particles.debris(x, y, z, info.side, before === Block.LEAVES ? 4 : 12);
+    sfx.play(before === Block.LOG ? 'chop' : before === Block.LEAVES ? 'whoosh' : isDiggable(before) && MINE_YIELD[before] !== undefined ? 'pick' : 'break', at, before === Block.LEAVES ? 0.3 : 1);
+  } else if (isGate(after) && isGate(before)) {
+    sfx.play('gateSlam', at, 0.6);
+  } else if (after !== Block.AIR && after !== Block.WATER && by !== selfId) {
+    particles.puff(x, y, z, info.top);
+    sfx.play(after === Block.PLANKS || after === Block.LOG ? 'thudWood' : 'thudStone', at, by === 0 ? 0.5 : 0.8);
+  }
+}
+
 // ---------- build mode ----------
 const build = new BuildController(scene, blueprints, (m) => net.send(m), toast, () => selfInfo?.name ?? 'Commander');
 build.onSaveTarget = () => (bpTarget !== null ? blueprints.get(bpTarget)?.template ?? null : null);
 const modeLabel = $('mode-label');
 let harvestMode = false;
+/** M: mine designation (harvestMode + mine). */
+let mineMode = false;
 const renderMode = () => {
-  modeLabel.textContent = harvestMode ? 'Harvest · click a tree, drag over rock (RMB unmarks)'
-    : !build.active ? 'Explore · B build · H harvest' : build.custom ? 'Build · Custom Plan' : 'Build · Blueprints';
+  modeLabel.textContent = mineMode ? 'Mine · drag a box into a hill (RMB unmarks)' : harvestMode ? 'Harvest · click a tree, drag over rock (RMB unmarks)'
+    : !build.active ? 'Explore · B build · H harvest · M mine' : build.custom ? 'Build · Custom Plan' : 'Build · Blueprints';
   hotbar.style.display = build.active || harvestMode ? 'none' : 'flex';
 };
 
@@ -434,24 +545,37 @@ let harvestDrag: { start: THREE.Vector3; mark: boolean } | null = null;
 const harvestBox = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1)), new THREE.LineBasicMaterial({ color: 0xffb060 }));
 harvestBox.visible = false;
 scene.add(harvestBox);
-function sendHarvest(a: THREE.Vector3, b: THREE.Vector3, mark: boolean): void {
-  net.send({ t: 'harvest', min: [Math.min(a.x, b.x), Math.min(a.y, b.y), Math.min(a.z, b.z)], max: [Math.max(a.x, b.x), Math.max(a.y, b.y), Math.max(a.z, b.z)], mark });
+function sendHarvest(a: THREE.Vector3, b: THREE.Vector3, mark: boolean, mine = mineMode): void {
+  net.send({ t: 'harvest', min: [Math.min(a.x, b.x), Math.min(a.y, b.y), Math.min(a.z, b.z)], max: [Math.max(a.x, b.x), Math.max(a.y, b.y), Math.max(a.z, b.z)], mark, mine });
 }
 
 // ---------- workbench crafting panel (F) ----------
 let openBench: [number, number, number] | null = null;
+let openKind: StationKind = 'workbench';
 const craftPanel = $('craft-panel');
-const RECIPE_IDS = Object.keys(RECIPES) as RecipeId[];
+const ALL_RECIPES = Object.keys(RECIPES) as RecipeId[];
+let RECIPE_IDS = ALL_RECIPES.filter((r) => RECIPES[r].station === 'workbench');
+const RES_LABEL: Record<string, string> = { wood: 'Wood', stone: 'Stone', iron: 'Iron', mana: 'Mana' };
+function openStation(at: [number, number, number]): void {
+  const kind = stationOf(world.getBlock(...at)) ?? 'workbench';
+  openBench = at;
+  openKind = kind;
+  RECIPE_IDS = ALL_RECIPES.filter((r) => RECIPES[r].station === kind);
+  renderCraftPanel();
+}
 function queueRecipe(r: RecipeId): void {
   if (openBench) net.send({ t: 'craft', recipe: r, bench: openBench });
 }
 function renderCraftPanel(): void {
   craftPanel.classList.toggle('hidden', !openBench);
   if (!openBench) return;
+  $('craft-title').textContent = STATION_NAME[openKind];
+  $('craft-note').textContent = openKind === 'workbench' ? 'Orders are fulfilled by Carpenters (Workers can make the first saw).'
+    : openKind === 'mason' ? "Orders are fulfilled by Masons." : 'Orders are fulfilled by Runesmiths. Gear goes to idle Footmen.';
   $('craft-recipes').innerHTML = RECIPE_IDS.map((id, i) => {
     const r = RECIPES[id];
-    const cost = [r.cost.wood ? `${r.cost.wood} Wood` : '', r.cost.stone ? `${r.cost.stone} Stone` : ''].filter(Boolean).join(' + ');
-    return `<div class="recipe"><span><span class="dim">${i + 1}</span> ${escapeHtml(r.name)}<br><span class="cost">${cost}</span></span><button data-recipe="${id}">Queue</button></div>`;
+    const cost = RESOURCE_LIST.filter((k) => r.cost[k]).map((k) => `${r.cost[k]} ${RES_LABEL[k]}`).join(' + ');
+    return `<div class="recipe"><span><span class="dim">${i + 1}</span> ${escapeHtml(r.name)}<br><span class="cost">${cost}${r.blurb ? ` · ${escapeHtml(r.blurb)}` : ''}</span></span><button data-recipe="${id}">Queue</button></div>`;
   }).join('');
   const key = openBench.join(',');
   const mine = orders.filter((o) => o.bench.join(',') === key);
@@ -487,24 +611,31 @@ const typing = (e: Event) => e.target instanceof HTMLInputElement;
 addEventListener('keydown', (e) => {
   if (typing(e)) return;
   keys.add(e.code);
-  if (e.code.startsWith('Digit')) {
-    const n = Number(e.code.slice(5));
+  if (e.code.startsWith('Digit') || e.code === 'Minus' || e.code === 'Equal') {
+    const n = e.code === 'Minus' ? 11 : e.code === 'Equal' ? 12 : Number(e.code.slice(5)) || 10;
     if (openBench) { if (n >= 1 && n <= RECIPE_IDS.length) queueRecipe(RECIPE_IDS[n - 1]!); }
     else if (build.custom) { if (n === 1) build.setMaterial('WOOD_PLANK'); if (n === 2) build.setMaterial('COBBLE_STONE'); }
     else if (build.active) { if (n >= 1) build.select(n - 1); }
-    else if (n >= 1 && n <= PLACEABLE.length) selectSlot(n - 1);
+    else if (n >= 1 && n <= PLACEABLE.length && !harvestMode) selectSlot(n - 1);
   }
   if (e.repeat) return;
   switch (e.code) {
-    case 'KeyB': harvestMode = false; build.toggle(); renderMode(); break;
+    case 'KeyB': harvestMode = mineMode = false; build.toggle(); renderMode(); break;
+    case 'KeyM':
+      mineMode = !mineMode;
+      harvestMode = mineMode;
+      if (harvestMode && build.active) build.toggle();
+      renderMode();
+      break;
     case 'KeyH':
-      harvestMode = !harvestMode;
+      harvestMode = !(harvestMode && !mineMode);
+      mineMode = false;
       if (harvestMode && build.active) build.toggle();
       renderMode();
       break;
     case 'KeyF':
       if (openBench) openBench = null;
-      else if (target && world.getBlock(target.x, target.y, target.z) === Block.WORKBENCH) openBench = [target.x, target.y, target.z];
+      else if (target && stationOf(world.getBlock(target.x, target.y, target.z))) openStation([target.x, target.y, target.z]);
       else net.send({ t: 'rally' });
       renderCraftPanel();
       break;
@@ -512,6 +643,8 @@ addEventListener('keydown', (e) => {
     case 'KeyZ': cleave(); break;
     case 'KeyG': net.send({ t: 'bell' }); break;
     case 'KeyV': if (!build.active) cycleChassis(); break;
+    case 'KeyT': warhorn(); break;
+    case 'Slash': e.preventDefault(); openCommand(); break;
     case 'KeyC': if (build.active) { build.setCustom(!build.custom); renderMode(); } break;
     case 'KeyR': if (build.active && !build.custom) build.rotate(); break;
     case 'Enter': if (build.custom) build.confirmPlan(); break;
@@ -539,7 +672,9 @@ addEventListener('blur', () => {
 });
 const locked = () => document.pointerLockElement === canvas;
 let overlayDismissed = false;
-$('play').onclick = () => void canvas.requestPointerLock();
+$('play').onclick = () => { sfx.unlock(); void canvas.requestPointerLock(); };
+addEventListener('pointerdown', () => sfx.unlock());
+addEventListener('keydown', () => sfx.unlock(), { once: true });
 canvas.addEventListener('click', (e) => {
   if (followCam.tactical > 0.5) { tacticalClick(e.clientX, e.clientY); return; }
   if (!locked()) void canvas.requestPointerLock();
@@ -663,10 +798,11 @@ function updateTarget(): void {
       (harvestBox.material as THREE.LineBasicMaterial).color.setHex(harvestDrag.mark ? 0xffb060 : 0xff6a6a);
     }
   }
-  const benchTarget = !harvestMode && !build.active && target && world.getBlock(target.x, target.y, target.z) === Block.WORKBENCH;
+  const benchKind = !harvestMode && !build.active && target ? stationOf(world.getBlock(target.x, target.y, target.z)) : null;
+  const benchTarget = !!benchKind;
   const harvestable = harvestTarget && HARVEST_YIELD[world.getBlock(harvestTarget.x, harvestTarget.y, harvestTarget.z)] !== undefined;
   const rc = !reviving ? reviveContext() : null;
-  const hint = openBench ? '' : rc ? `Hold E: ${rc.label.replace('…', '').replace('Reviving', 'revive').replace('Reforging', 'reforge')}` : benchTarget ? 'F: use workbench' : harvestMode ? (harvestable ? 'Click to mark for harvest' : 'Aim at a tree or rock') : '';
+  const hint = openBench ? '' : rc ? `Hold E: ${rc.label.replace('…', '').replace('Reviving', 'revive').replace('Reforging', 'reforge')}` : benchTarget ? `F: use the ${STATION_NAME[benchKind!]}` : mineMode ? 'Drag a box over the rock or hill to tunnel into' : harvestMode ? (harvestable ? 'Click to mark for harvest' : 'Aim at a tree or rock') : bayHint();
   hintEl.textContent = hint;
   hintEl.classList.toggle('hidden', !hint);
   if (openBench && Math.hypot(openBench[0] + 0.5 - me.pos.x, openBench[2] + 0.5 - me.pos.z) > 10) { openBench = null; renderCraftPanel(); }
@@ -678,8 +814,11 @@ function updateTarget(): void {
 
 function dig(x: number, y: number, z: number): boolean {
   if (!isDiggable(world.getBlock(x, y, z)) || !withinReach(x, y, z)) return false;
+  const before = world.getBlock(x, y, z);
   world.setBlock(x, y, z, Block.AIR);
   net.send({ t: 'dig', x, y, z });
+  particles.debris(x, y, z, BLOCKS[before]?.side ?? 0x888888);
+  sfx.play(before === Block.LOG ? 'chop' : MINE_YIELD[before] !== undefined ? 'pick' : 'break');
   return true;
 }
 
@@ -689,9 +828,15 @@ function place(x: number, y: number, z: number, b: number): boolean {
   if (cost && stockpile[cost] <= 0) { toast(`Not enough ${cost}.`, 'warn'); flashResource(cost); return false; }
   world.setBlock(x, y, z, b);
   net.send({ t: 'place', x, y, z, b });
+  particles.puff(x, y, z, BLOCKS[b]?.top ?? 0xffffff);
+  sfx.play(b === Block.PLANKS || b === Block.LOG || b === Block.WORKBENCH ? 'thudWood' : 'thudStone');
   return true;
 }
 
+function bayHint(): string {
+  if (build.active || !atChassisBay()) return '';
+  return `V: swap chassis (${CHASSIS_INFO[(selfInfo?.chassis ?? 'vanguard') as ChassisId].name})`;
+}
 const digTarget = () => { if (target) dig(target.x, target.y, target.z); };
 const placeTarget = () => {
   if (target) place(target.x + target.nx, target.y + target.ny, target.z + target.nz, PLACEABLE[selected]!);
@@ -757,6 +902,13 @@ function frame(now: number): void {
     s.mesh.scale.setScalar(0.5 + t * CLEAVE.radius);
     (s.mesh.material as THREE.MeshBasicMaterial).opacity = 0.9 * (1 - t);
   }
+  particles.update(dt);
+  for (let i = arrows.length - 1; i >= 0; i--) {
+    if (now - arrows[i]!.born > 160) { scene.remove(arrows[i]!.line); arrows[i]!.line.geometry.dispose(); arrows.splice(i, 1); }
+  }
+  sfx.listener = { x: me.pos.x, y: me.pos.y, z: me.pos.z };
+  sfx.hum(selfId, localBeam !== null);
+  for (const r of remotes.positions()) sfx.hum(r.id, beamTargets.has(r.id), r);
   updateOverlay(now);
   updateCombatHud(now);
 
@@ -774,8 +926,29 @@ function frame(now: number): void {
 }
 requestAnimationFrame(frame);
 
+// ---------- "/" command box (/save, /load) ----------
+const cmdBox = $<HTMLInputElement>('command');
+function openCommand(): void {
+  if (locked()) document.exitPointerLock();
+  cmdBox.classList.remove('hidden');
+  cmdBox.value = '/';
+  cmdBox.focus();
+}
+cmdBox.addEventListener('keydown', (e) => {
+  e.stopPropagation();
+  if (e.key === 'Enter') {
+    const text = cmdBox.value.trim();
+    if (text.length > 1) net.send({ t: 'command', text });
+    cmdBox.classList.add('hidden');
+    cmdBox.blur();
+  } else if (e.key === 'Escape') { cmdBox.classList.add('hidden'); cmdBox.blur(); }
+});
+
 // ---------- overlay: health bars, beacons, strategic-map icons ----------
-const JOB_CLASS: Record<number, string> = { [Job.WORKER]: 'worker', [Job.CARPENTER]: 'carpenter', [Job.FOOTMAN]: 'footman', [Job.RAIDER]: 'raider' };
+const JOB_CLASS: Record<number, string> = {
+  [Job.WORKER]: 'worker', [Job.CARPENTER]: 'carpenter', [Job.FOOTMAN]: 'footman', [Job.RAIDER]: 'raider',
+  [Job.MASON]: 'mason', [Job.RUNESMITH]: 'runesmith', [Job.KNIGHT]: 'footman knight', [Job.ARCHER]: 'footman archer',
+};
 const hex = (c: number) => `#${c.toString(16).padStart(6, '0')}`;
 let wasTactical = false;
 function updateOverlay(now: number): void {
@@ -830,11 +1003,13 @@ function updateOverlay(now: number): void {
 
 function updateCombatHud(now: number): void {
   const hp = Math.max(0, Math.round(selfHp));
-  $('hp-fill').style.width = `${(hp / COMMANDER_STATS.maxHp) * 100}%`;
-  $('hp-text').textContent = selfDowned ? 'DOWNED' : `${hp} / ${COMMANDER_STATS.maxHp}`;
-  $('hp-bar').classList.toggle('low', hp < 35);
+  const max = selfMaxHp();
+  $('hp-fill').style.width = `${(hp / max) * 100}%`;
+  $('hp-text').textContent = selfDowned ? 'DOWNED' : `${hp} / ${max}`;
+  $('hp-bar').classList.toggle('low', hp < max * 0.3);
   const cd = Math.max(0, cleaveReadyAt - now) / (CLEAVE.cooldown * 1000);
   $('cleave-cd').style.width = `${(1 - cd) * 100}%`;
+  $('horn-cd').style.width = `${(1 - Math.max(0, hornReadyAt - now) / (WARHORN.cooldown * 1000)) * 100}%`;
   $('clock-icon').textContent = dayNight.night ? '☾' : '☀';
   $('clock-label').textContent = dayNight.label();
   // Downed screen with the recall countdown.
@@ -906,7 +1081,11 @@ Object.assign(window, {
     town: () => townView.town,
     orders: () => orders,
     harvest: (a: number[], b: number[], mark = true) => sendHarvest(new THREE.Vector3(a[0], a[1], a[2]), new THREE.Vector3(b[0], b[1], b[2]), mark),
-    openBench: (x: number, y: number, z: number) => { openBench = [x, y, z]; renderCraftPanel(); },
+    openBench: (x: number, y: number, z: number) => openStation([x, y, z]),
+    mine: (a: number[], b: number[]) => sendHarvest(new THREE.Vector3(a[0], a[1], a[2]), new THREE.Vector3(b[0], b[1], b[2]), true, true),
+    juice: () => ({ sounds: sfx.played, particles: particles.spawned, audio: sfx.ready }),
+    chassisTier: () => townTier,
+    command: (text: string) => net.send({ t: 'command', text }),
     craft: (r: RecipeId) => queueRecipe(r),
     pressKey: (code: string) => dispatchEvent(new KeyboardEvent('keydown', { code })),
     nearestBlueprint: () => blueprints.nearest(eye(), BEAM_RANGE),
@@ -917,6 +1096,11 @@ Object.assign(window, {
     send: (m: unknown) => net.send(m as never),
     zoom: (z: number) => { followCam.zoomTarget = z; },
     teleport: (x: number, y: number, z: number) => { me.pos.set(x, y, z); me.vel.set(0, 0, 0); },
+    /** Top standable y at a column (solid below, two open cells above), or null. */
+    groundAt: (x: number, z: number) => {
+      for (let y = 60; y > 1; y--) if (isSolid(world.getBlock(x, y - 1, z)) && !isSolid(world.getBlock(x, y, z)) && !isSolid(world.getBlock(x, y + 1, z))) return y;
+      return null;
+    },
     tacticalClick: (x: number, y: number) => tacticalClick(x, y),
     project: (x: number, y: number, z: number) => layer.project(x, y, z),
   },

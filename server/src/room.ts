@@ -5,10 +5,13 @@ import {
   decodePose, encodeChunkUnload, encodeEntities, hashString, isDiggable, isReplaceable, parseChunkKey, toArrayBuffer, toChunk,
   BEAM_RANGE, BEAM_RATE, encodeVillagers, isRecipeId, BLOCK_COST, BLUEPRINT_PLACE_RANGE, DIG_REWARD, STARTING_STOCKPILE,
   COMMANDER_STATS, REVIVE, Item, isChassis, type ChassisId,
+  CHASSIS_INFO, CHASSIS_SWAP_RANGE, ITEM_RESOURCE, Job, MASON_RIG, NEEDS_MASON, NEEDS_RUNESMITH, STEWARD_RIG, WARHORN, Block,
+  JOB_NAMES, commanderMaxHp,
   type ClientMessage, type EntityState, type NoticeCode, type PlayerInfo, type ResourceType, type ServerMessage, type Stockpile,
 } from '@hearthguard/shared';
 import { BlueprintManager, toWire, type ActiveBlueprint } from './blueprints';
 import { Defense } from './defense';
+import { loadSnapshot, saveSnapshot, type RoomSnapshot } from './persist';
 import { Town } from './town';
 import { ServerWorld } from './world';
 
@@ -16,6 +19,7 @@ const BLUEPRINT_MAX_HALF = 12;
 const COLORS = [0x4fc3f7, 0xffb74d, 0xba68c8, 0x81c784];
 const MAX_BUFFERED = 2 * 1024 * 1024;
 const DEBUG = process.env.HEARTHGUARD_DEBUG === '1';
+const AUTOSAVE_MS = Number(process.env.HEARTHGUARD_AUTOSAVE_MS ?? 60_000);
 
 interface Player {
   id: number;
@@ -40,7 +44,9 @@ interface Player {
   lastNoticeAt: number;
   // Phase 4 combat
   hp: number;
+  maxHp: number;
   chassis: ChassisId;
+  warhornReadyAt: number;
   downed: boolean;
   downedAt: number;
   lastDamageAt: number;
@@ -63,9 +69,14 @@ export class Room {
   private readonly spawn: [number, number, number];
   emptySince = Date.now();
 
-  constructor(readonly id: string, private readonly log: (msg: string) => void) {
+  /** Called by the server when /load asks for this room to be rebuilt from disk. */
+  onReloadRequest: (() => void) | null = null;
+  private lastSaveAt = Date.now();
+
+  constructor(readonly id: string, private readonly log: (msg: string) => void, snap: RoomSnapshot | null = loadSnapshot(id)) {
     this.world = new ServerWorld(hashString(`hearthguard:${id}`));
-    this.spawn = this.world.findSpawn();
+    if (snap) this.world.importModified(snap.chunks);
+    this.spawn = snap ? snap.spawn : this.world.findSpawn();
     this.blueprints = new BlueprintManager(this.world);
     this.town = new Town({
       world: this.world,
@@ -75,18 +86,84 @@ export class Room {
       broadcastStockpile: () => this.broadcast({ t: 'stockpile', stockpile: { ...this.stockpile } }),
       setBlock: (x, y, z, b, by) => this.applyBlock(x, y, z, b, by),
       commanders: () => [...this.players.values()],
+      onChassisTier: (tier) => {
+        for (const p of this.players.values()) this.setMaxHp(p);
+        this.broadcast({ t: 'notice', code: 'TOWN', message: `A Rune-Core was forged: every chassis is now tier ${tier} (+HP, +damage).` });
+      },
       log: (m) => this.log(`room ${this.id}: ${m}`),
     });
-    this.town.found(this.spawn);
+    if (snap) {
+      Object.assign(this.stockpile, { iron: 0, mana: 0 }, snap.stockpile);
+      this.town.restore(snap.town);
+      for (const b of snap.blueprints) this.blueprints.restore(b.id, b.template, b.origin, b.ownerId);
+      // Gates live in modified chunks: index them so the bell can lock them.
+      const cells: Array<[number, number, number]> = [];
+      for (const [k] of snap.chunks) {
+        const [cx, cy, cz] = parseChunkKey(k);
+        const d = this.world.getChunk(cx, cy, cz);
+        for (let i = 0; i < d.length; i++) {
+          if (d[i] === Block.GATE_OPEN || d[i] === Block.GATE_CLOSED) cells.push([cx * 16 + (i & 15), cy * 16 + (i >> 8), cz * 16 + ((i >> 4) & 15)]);
+        }
+      }
+      this.town.indexGates(cells);
+      this.log(`room ${id}: restored from save (${snap.savedAt}): ${snap.chunks.length} edited chunks, ${snap.town.villagers.length} villagers, ${snap.blueprints.length} blueprints`);
+    } else this.town.found(this.spawn);
     this.defense = new Defense({
       town: this.town,
       stockpile: this.stockpile,
       commanders: () => [...this.players.values()],
       broadcast: (m) => this.broadcast(m),
       broadcastStockpile: () => this.broadcast({ t: 'stockpile', stockpile: { ...this.stockpile } }),
+      setBlock: (x, y, z, b) => { this.applyBlock(x, y, z, b, 0); },
+      getBlock: (x, y, z) => this.world.getBlock(x, y, z),
+      chassisTier: () => this.town.chassisTier,
       onDowned: (c) => { const p = this.players.get(c.id); if (p) { this.setBeam(p, null); p.state = CommanderState.Downed; p.reviveActive = false; } },
       log: (m) => this.log(`room ${this.id}: ${m}`),
     });
+    if (snap) { this.defense.time = snap.clock.time; this.defense.day = snap.clock.day; }
+  }
+
+  // ---------------- persistence ----------------
+
+  snapshot(): RoomSnapshot {
+    return {
+      version: 1, id: this.id, seed: this.world.seed, savedAt: new Date().toISOString(), spawn: this.spawn,
+      stockpile: { ...this.stockpile }, chunks: this.world.exportModified(),
+      blueprints: this.blueprints.all().map((b) => ({ id: b.id, template: b.template, origin: b.origin, ownerId: b.ownerId })),
+      town: this.town.snapshot(), clock: { time: this.defense.time, day: this.defense.day },
+    };
+  }
+
+  save(): string {
+    const path = saveSnapshot(this.snapshot());
+    this.lastSaveAt = Date.now();
+    this.log(`room ${this.id}: saved to ${path}`);
+    return path;
+  }
+
+  /** Chat-style commands typed after "/" in the client. */
+  private onCommand(p: Player, text: string): void {
+    const cmd = text.trim().toLowerCase().split(/\s+/)[0];
+    if (cmd === '/save') {
+      try {
+        this.save();
+        this.broadcast({ t: 'saved', ok: true, message: `${p.name} saved the kingdom.` });
+      } catch (e) {
+        this.send(p, { t: 'saved', ok: false, message: `Save failed: ${(e as Error).message}` });
+      }
+    } else if (cmd === '/load') {
+      if (!loadSnapshot(this.id)) return this.send(p, { t: 'saved', ok: false, message: 'No save for this room yet. Use /save first.' });
+      this.broadcast({ t: 'reload', message: `${p.name} is loading the last save…` });
+      this.log(`room ${this.id}: /load by ${p.name}`);
+      this.onReloadRequest?.();
+    } else {
+      this.send(p, { t: 'saved', ok: false, message: 'Commands: /save (write the kingdom to disk), /load (roll back to the last save).' });
+    }
+  }
+
+  /** Close every connection (used by /load before the room is rebuilt). */
+  kickAll(): void {
+    for (const p of this.players.values()) p.ws.close(4000, 'reload');
   }
 
   /** Every authoritative block change goes through here: world, clients, nav graph, harvest marks, blueprints. */
@@ -142,7 +219,7 @@ export class Room {
       x: sx + (offset % 2) * 1.5, y: sy, z: sz + Math.floor(offset / 2) * 1.5, yaw: 0, state: CommanderState.Idle,
       lastPoseAt: Date.now(), sentChunks: new Set(), wantedChunks: [], streamCenter: '',
       editsThisSecond: 0, editWindowStart: Date.now(), beamTarget: null, beamAcc: 0, lastNoticeAt: 0,
-      hp: COMMANDER_STATS.maxHp, chassis: 'vanguard', downed: false, downedAt: 0, lastDamageAt: 0, nextAttackAt: 0,
+      hp: commanderMaxHp('vanguard', this.town.chassisTier), maxHp: commanderMaxHp('vanguard', this.town.chassisTier), chassis: 'vanguard', warhornReadyAt: 0, downed: false, downedAt: 0, lastDamageAt: 0, nextAttackAt: 0,
       cleaveReadyAt: 0, reviveActive: false, reviveProgress: 0,
     };
     if (commanderHitsSolid(this.world.getBlock, p)) { p.x = sx; p.z = sz; }
@@ -216,7 +293,7 @@ export class Room {
         const max: [number, number, number] = [Math.max(a[0]!, b[0]!), Math.max(a[1]!, b[1]!), Math.max(a[2]!, b[2]!)];
         if (max.some((v, i) => v - min[i]! > 15)) return this.notice(p, 'TOWN', 'Harvest areas are limited to 16x16x16.');
         if (Math.hypot(min[0] - p.x, min[2] - p.z) > 48) return;
-        this.town.designate(min, max, !!msg.mark);
+        this.town.designate(min, max, !!msg.mark, !!msg.mine);
         return;
       }
       case 'craft': {
@@ -238,14 +315,33 @@ export class Room {
         else if (!p.downed) this.send(p, { t: 'cooldown', ability: 'cleave', readyIn: Math.max(0, p.cleaveReadyAt - Date.now()) });
         return;
       }
+      case 'warhorn': {
+        const r = this.defense.warhorn(p, Date.now());
+        if (typeof r === 'string') return this.notice(p, 'TOWN', r, undefined, true);
+        if (!r) return;
+        this.broadcast({ t: 'warhorn', by: p.id, x: p.x, y: p.y, z: p.z, ids: r });
+        this.send(p, { t: 'cooldown', ability: 'warhorn', readyIn: WARHORN.cooldown * 1000 });
+        return;
+      }
+      case 'command':
+        return this.onCommand(p, String(msg.text ?? ''));
       case 'bell':
         if (!p.downed) this.defense.setAlert(!this.defense.alert, p.name);
         return;
-      case 'chassis':
-        if (!isChassis(msg.chassis) || p.chassis === msg.chassis) return;
+      case 'chassis': {
+        if (!isChassis(msg.chassis) || p.chassis === msg.chassis || p.downed) return;
+        // The chassis bay is the Town Hearth or any Rune Forge.
+        const h = this.town.hearth;
+        const bays = [h, ...[...this.town.stations.values()].filter((s) => s.kind === 'forge').map((s) => s.at)];
+        if (!bays.some((b) => Math.hypot(b[0] + 0.5 - p.x, b[2] + 0.5 - p.z) <= CHASSIS_SWAP_RANGE && Math.abs(b[1] - p.y) < 4))
+          return this.notice(p, 'TOWN', 'Swap chassis at the Town Hearth or a Rune Forge.', undefined, true);
         p.chassis = msg.chassis;
+        this.setMaxHp(p);
+        if (p.beamTarget !== null) this.setBeam(p, null);
         this.broadcast({ t: 'chassis', id: p.id, chassis: p.chassis });
+        this.log(`room ${this.id}: ${p.name} switched to the ${CHASSIS_INFO[p.chassis].name}`);
         return;
+      }
       case 'rally': {
         if (p.downed) return;
         const following = this.defense.rally(p);
@@ -272,6 +368,7 @@ export class Room {
         if (msg.cmd === 'night') this.defense.setTime(0.6199);
         else if (msg.cmd === 'day') this.defense.setTime(0.9999);
         else if (msg.cmd === 'damageSelf') this.defense.damageCommander(p, 40, now);
+        else if (msg.cmd === 'grant') { for (const k of ['wood', 'stone', 'iron', 'mana'] as const) this.stockpile[k] += 20; this.broadcast({ t: 'stockpile', stockpile: { ...this.stockpile } }); }
         else if (msg.cmd === 'freezeClock') this.defense.frozen = true;
         else if (msg.cmd === 'raiderHere') this.defense.spawnRaiderNear(p.x, p.y, p.z);
         else if (msg.cmd === 'sword') { const h = this.town.hearth; this.town.dropItem(Item.FOOTMAN_SWORD, h[0] + 1.5, h[1], h[2] + 0.5, true); }
@@ -314,6 +411,15 @@ export class Room {
       if (!PLACEABLE.includes(b) || !isReplaceable(current)) return reject();
       for (const other of this.players.values()) if (commanderOverlapsCell(other, x, y, z)) return reject();
       if (this.town.villagerOverlaps(x, y, z)) return reject();
+      const has = (job: number) => [...this.town.villagers.values()].some((v) => v.job === job);
+      if (NEEDS_MASON.includes(b) && !has(Job.MASON)) {
+        this.notice(p, 'TOWN', 'Only a town with a Mason can build that. Craft a Mason\'s Chisel at the workbench.', undefined, true);
+        return reject();
+      }
+      if (NEEDS_RUNESMITH.includes(b) && !has(Job.RUNESMITH)) {
+        this.notice(p, 'TOWN', 'A Rune Forge needs a Runesmith. A Mason crafts the Runesmith\'s Hammer.', undefined, true);
+        return reject();
+      }
       cost = BLOCK_COST[b];
       if (cost && this.stockpile[cost] <= 0) {
         this.notice(p, 'INSUFFICIENT_RESOURCES', `Not enough ${cost} to place that block.`, cost, true);
@@ -321,7 +427,7 @@ export class Room {
       }
       next = b;
     }
-    if (reward) this.stockpile[reward]++;
+    if (reward) this.stockpile[reward] += p.chassis === 'steward' ? STEWARD_RIG.yieldMult : 1;
     if (cost) this.stockpile[cost]--;
     if (!this.applyBlock(x, y, z, next, p.id)) return reject();
     if (reward || cost) this.broadcast({ t: 'stockpile', stockpile: { ...this.stockpile } });
@@ -351,7 +457,7 @@ export class Room {
     const dx = Math.max(bp.min[0] - ex, 0, ex - bp.max[0]);
     const dy = Math.max(bp.min[1] - ey, 0, ey - bp.max[1]);
     const dz = Math.max(bp.min[2] - ez, 0, ez - bp.max[2]);
-    return Math.hypot(dx, dy, dz) <= BEAM_RANGE;
+    return Math.hypot(dx, dy, dz) <= (p.chassis === 'mason' ? MASON_RIG.beamRange : BEAM_RANGE);
   }
 
   private setBeam(p: Player, id: number | null): void {
@@ -374,7 +480,7 @@ export class Room {
     if (p.beamTarget === null) return;
     const bp = this.blueprints.get(p.beamTarget);
     if (!bp || !this.withinBeamRange(p, bp)) return this.setBeam(p, null);
-    p.beamAcc += BEAM_RATE / TICK_RATE;
+    p.beamAcc += (BEAM_RATE * (p.chassis === 'mason' ? MASON_RIG.beamRateMult : 1)) / TICK_RATE;
     while (p.beamAcc >= 1) {
       p.beamAcc -= 1;
       if (!this.buildNext(p, bp)) { p.beamAcc = 0; break; }
@@ -436,9 +542,11 @@ export class Room {
     if (this.players.size > 0) {
       this.defense.update(dt, now);
       this.updateRevives(dt, now);
+      this.magnet();
+      if (now - this.lastSaveAt > AUTOSAVE_MS) { try { this.save(); } catch (e) { this.log(`room ${this.id}: autosave failed: ${(e as Error).message}`); this.lastSaveAt = now; } }
     }
     const entities: EntityState[] = [...this.players.values()].map((p) => ({
-      id: p.id, x: p.x, y: p.y, z: p.z, yaw: p.yaw, state: p.downed ? CommanderState.Downed : p.state, hp: p.hp / COMMANDER_STATS.maxHp,
+      id: p.id, x: p.x, y: p.y, z: p.z, yaw: p.yaw, state: p.downed ? CommanderState.Downed : p.state, hp: p.hp / p.maxHp,
     }));
     const frame = encodeEntities(this.tick, entities);
     // Active simulation bubble: the town only ticks while Commanders are present.
@@ -453,6 +561,29 @@ export class Room {
       p.ws.send(frame);
       if (villagerFrame) p.ws.send(villagerFrame);
     }
+  }
+
+  /** Max HP follows chassis and the town's Rune-Core tier; current HP keeps its fraction. */
+  private setMaxHp(p: Player): void {
+    const max = commanderMaxHp(p.chassis, this.town.chassisTier);
+    p.hp = p.downed ? 0 : Math.max(1, Math.round((p.hp / p.maxHp) * max));
+    p.maxHp = max;
+  }
+
+  /** Steward-Rig: loose resources within reach fly into the stockpile. */
+  private magnet(): void {
+    let changed = false;
+    for (const p of this.players.values()) {
+      if (p.chassis !== 'steward' || p.downed) continue;
+      for (const it of [...this.town.items.values()]) {
+        const res = ITEM_RESOURCE[it.item];
+        if (!res || Math.hypot(it.x - p.x, it.z - p.z) > STEWARD_RIG.magnetRadius || Math.abs(it.y - p.y) > 3) continue;
+        this.town.removeItem(it.id);
+        this.stockpile[res]++;
+        changed = true;
+      }
+    }
+    if (changed) this.broadcast({ t: 'stockpile', stockpile: { ...this.stockpile } });
   }
 
   /** Hold-E revives (field or hearth reforge) and the solo / everyone-down hearth fallback. */
@@ -487,7 +618,7 @@ export class Room {
 
   private revive(p: Player, by: string, atHearth: boolean): void {
     p.downed = false;
-    p.hp = Math.round(COMMANDER_STATS.maxHp * REVIVE.reviveHpFraction);
+    p.hp = Math.round(p.maxHp * REVIVE.reviveHpFraction);
     p.lastDamageAt = Date.now();
     p.state = CommanderState.Idle;
     if (atHearth) {
@@ -545,4 +676,5 @@ export class Room {
   }
 }
 
+void JOB_NAMES; void Block; void COMMANDER_STATS;
 const info = (p: Player): PlayerInfo => ({ id: p.id, name: p.name, color: p.color, chassis: p.chassis });

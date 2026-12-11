@@ -1,5 +1,5 @@
 import {
-  Block, CHUNK_SIZE, TerrainGenerator, WORLD_CHUNKS_Y, chunkKey, encodeChunkPacket, rleEncode, toChunk, toLocal, voxelIndex,
+  Block, CHUNK_SIZE, TerrainGenerator, WORLD_CHUNKS_Y, chunkKey, encodeChunkPacket, rleDecode, rleEncode, toChunk, toLocal, voxelIndex,
 } from '@hearthguard/shared';
 
 /**
@@ -74,6 +74,20 @@ export class ServerWorld {
     data[voxelIndex(toLocal(x), toLocal(y), toLocal(z))] = b;
     this.packetCache.delete(key);
     return true;
+  }
+
+  /** Player-modified chunks as [key, base64 RLE] pairs (unmodified terrain regenerates from the seed). */
+  exportModified(): Array<[string, string]> {
+    return [...this.modified].map(([k, d]) => [k, Buffer.from(rleEncode(d)).toString('base64')]);
+  }
+
+  importModified(list: Array<[string, string]>): void {
+    for (const [k, b64] of list) {
+      const data = rleDecode(new Uint8Array(Buffer.from(b64, 'base64')));
+      this.modified.set(k, data);
+      this.cache.delete(k);
+      this.packetCache.delete(k);
+    }
   }
 
   findSpawn(): [number, number, number] {

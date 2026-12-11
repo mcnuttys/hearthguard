@@ -24,14 +24,18 @@ interface V {
 export interface UnitView { id: number; job: number; state: number; hp: number; pos: THREE.Vector3; name: string }
 
 const SKIN = [0xf1c9a5, 0xe0ac83, 0xc68863, 0x9b6a4b];
-const TUNIC: Record<number, number> = { [Job.WORKER]: 0x8b6d3f, [Job.CARPENTER]: 0x3f6e8c, [Job.FOOTMAN]: 0x6e7884, [Job.RAIDER]: 0x5b4a2e };
+const TUNIC: Record<number, number> = {
+  [Job.WORKER]: 0x8b6d3f, [Job.CARPENTER]: 0x3f6e8c, [Job.FOOTMAN]: 0x6e7884, [Job.RAIDER]: 0x5b4a2e,
+  [Job.MASON]: 0x8d8f94, [Job.RUNESMITH]: 0x4b3a6b, [Job.KNIGHT]: 0xc3cbd4, [Job.ARCHER]: 0x3d6b3a,
+};
 const GOBLIN_SKIN = 0x6fa04a;
 const ITEM_COLOR: Record<number, number> = {
   [Item.LOG]: 0x7a5130, [Item.STONE]: 0x9a948c, [Item.PLANK]: 0xc8955a, [Item.CARPENTER_SAW]: 0xc9ccd6, [Item.FOOTMAN_SWORD]: 0xd8dce6,
+  [Item.IRON]: 0x9a7f6a, [Item.MANA_SHARD]: 0x5fe8ff,
 };
 
 type PartName = 'legL' | 'legR' | 'body' | 'apron' | 'armL' | 'armR' | 'head' | 'brim' | 'crown' | 'cap' | 'carry' | 'saw'
-  | 'sword' | 'shield' | 'trim' | 'ears' | 'club';
+  | 'sword' | 'shield' | 'trim' | 'ears' | 'club' | 'bow' | 'hammer';
 interface PartDef { geo: THREE.BufferGeometry; pivot: [number, number, number]; offset: [number, number, number] }
 
 const PARTS: Record<PartName, PartDef> = {
@@ -52,6 +56,8 @@ const PARTS: Record<PartName, PartDef> = {
   trim: { geo: new THREE.BoxGeometry(0.48, 0.07, 0.32), pivot: [0, 0.5, 0], offset: [0, 0, 0] },
   ears: { geo: new THREE.BoxGeometry(0.62, 0.1, 0.06), pivot: [0, 1.2, -0.02], offset: [0, 0, 0] },
   club: { geo: new THREE.BoxGeometry(0.1, 0.1, 0.55), pivot: [0.3, 0.93, 0], offset: [0, -0.42, 0.24] },
+  bow: { geo: new THREE.BoxGeometry(0.05, 0.85, 0.08), pivot: [-0.3, 0.93, 0], offset: [-0.02, -0.4, 0.14] },
+  hammer: { geo: new THREE.BoxGeometry(0.2, 0.16, 0.16), pivot: [0.3, 0.93, 0], offset: [0, -0.42, 0.44] },
 };
 
 /** Villagers drawn with one InstancedMesh per body part; job-coloured tunics, hats and props. */
@@ -182,26 +188,33 @@ export class VillagerRenderer {
     const chop = working ? -1.2 + Math.sin(time * 0.012 + v.info.id) * 0.9 : fighting ? -1.4 + Math.sin(time * 0.016 + v.info.id) * 1.1 : 0;
     const carrying = v.carried !== Item.NONE && !goblin;
     const carpenter = v.job === Job.CARPENTER;
-    const footman = v.job === Job.FOOTMAN;
+    const melee = v.job === Job.FOOTMAN || v.job === Job.KNIGHT;
+    const footman = melee;
+    const archer = v.job === Job.ARCHER;
+    const knight = v.job === Job.KNIGHT;
+    const crafter = v.job === Job.MASON || v.job === Job.RUNESMITH;
     const worker = v.job === Job.WORKER;
     const cower = v.state === VillagerState.SHELTERING ? 0.5 : 0;
     const armR = carrying ? -2.6 : working || fighting ? chop : walk * 0.8;
     const swing: Record<PartName, number> = {
       legL: walk, legR: -walk, armL: carrying ? -2.6 : footman ? -0.6 - (fighting ? 0.4 : 0) : -walk * 0.8 - cower, armR,
       body: cower * 0.3, apron: 0, head: 0, brim: 0, crown: 0, cap: 0, carry: 0, saw: armR, sword: armR, club: armR, shield: -0.6 - (fighting ? 0.4 : 0),
-      trim: 0, ears: 0,
+      trim: 0, ears: 0, bow: archer ? -1.3 - (fighting ? 0.3 : 0) : 0, hammer: armR,
     };
     const visible: Record<PartName, boolean> = {
       legL: true, legR: true, body: true, armL: true, armR: true, head: true,
-      apron: carpenter, cap: carpenter || footman, saw: carpenter && !carrying, brim: worker, crown: worker, carry: carrying,
-      sword: footman && !carrying, shield: footman && !carrying, trim: footman, ears: goblin, club: goblin,
+      apron: carpenter || crafter, cap: carpenter || footman || crafter, saw: carpenter && !carrying, brim: worker || archer, crown: worker, carry: carrying,
+      sword: footman && !carrying, shield: footman && !carrying, trim: footman || v.job === Job.RUNESMITH, ears: goblin, club: goblin || (crafter && !carrying),
+      bow: archer, hammer: crafter && !carrying,
     };
     const skin = goblin ? GOBLIN_SKIN : SKIN[v.info.id % SKIN.length]!;
     const tunic = TUNIC[v.job] ?? 0x8b6d3f;
     const colors: Record<PartName, number> = {
       legL: goblin ? 0x3e3222 : 0x5a4632, legR: goblin ? 0x3e3222 : 0x5a4632, body: tunic, armL: goblin ? skin : tunic, armR: goblin ? skin : tunic,
-      head: skin, apron: 0x6b4226, cap: footman ? 0x9aa3ad : 0x9c3b2e, brim: 0xd8b45a, crown: 0xcaa24c, carry: ITEM_COLOR[v.carried] ?? 0xffffff,
-      saw: 0xc9ccd6, sword: 0xdfe4ec, shield: 0x8a5a2e, trim: 0xb9c0c9, ears: skin, club: 0x5e3b1e,
+      head: skin, apron: v.job === Job.RUNESMITH ? 0x2e2238 : 0x6b4226,
+      cap: knight ? 0xe1e6ec : footman ? 0x9aa3ad : v.job === Job.MASON ? 0x6b6e73 : v.job === Job.RUNESMITH ? 0x2e2238 : 0x9c3b2e, brim: 0xd8b45a, crown: 0xcaa24c, carry: ITEM_COLOR[v.carried] ?? 0xffffff,
+      saw: 0xc9ccd6, sword: 0xdfe4ec, shield: knight ? 0x9aa6b4 : 0x8a5a2e, trim: v.job === Job.RUNESMITH ? 0x7ff6ff : 0xb9c0c9, ears: skin,
+      club: goblin ? 0x5e3b1e : 0x5e3b1e, bow: 0x7a5230, hammer: v.job === Job.RUNESMITH ? 0x6fe0ff : 0x7d8590,
     };
     for (const name of Object.keys(PARTS) as PartName[]) {
       const def = PARTS[name];
@@ -240,7 +253,8 @@ function makeLabel(name: string, job: number): THREE.Sprite {
   const w = Math.min(250, ctx.measureText(text).width + 20);
   ctx.fillStyle = 'rgba(40,26,16,0.6)';
   ctx.beginPath(); ctx.roundRect((256 - w) / 2, 14, w, 36, 10); ctx.fill();
-  ctx.fillStyle = job === Job.CARPENTER ? '#9fd4ff' : job === Job.FOOTMAN ? '#d6dde6' : '#ffe2a8';
+  ctx.fillStyle = ({ [Job.CARPENTER]: '#9fd4ff', [Job.FOOTMAN]: '#d6dde6', [Job.KNIGHT]: '#ffffff', [Job.ARCHER]: '#b6f08a',
+    [Job.MASON]: '#d9dde2', [Job.RUNESMITH]: '#c9a6ff' } as Record<number, string>)[job] ?? '#ffe2a8';
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
   ctx.fillText(text, 128, 33);
   const tex = new THREE.CanvasTexture(canvas);

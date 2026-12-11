@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { CommanderState, TICK_MS, type EntityState, type PlayerInfo } from '@hearthguard/shared';
-import { animateCommander, createCommanderMesh, type CommanderMesh } from './commander';
+import { animateCommander, createCommanderMesh, setChassis, type CommanderMesh } from './commander';
 
 const INTERP_DELAY_MS = 110; // ~2 server ticks of buffering
 
@@ -40,6 +40,7 @@ export class RemoteCommanders {
   add(info: PlayerInfo): void {
     if (info.id === this.selfId() || this.remotes.has(info.id)) return;
     const mesh = createCommanderMesh(info.color, info.name);
+    setChassis(mesh, info.chassis);
     mesh.root.visible = false;
     this.group.add(mesh.root);
     this.remotes.set(info.id, { info, mesh, snaps: [], lastX: 0, lastZ: 0, hp: 1, downed: false });
@@ -101,7 +102,13 @@ export class RemoteCommanders {
 
   setChassis(id: number, chassis: PlayerInfo['chassis']): void {
     const r = this.remotes.get(id);
-    if (r) r.info.chassis = chassis;
+    if (!r) return;
+    r.info.chassis = chassis;
+    setChassis(r.mesh, chassis);
+  }
+
+  position(id: number): THREE.Vector3 | null {
+    return this.remotes.get(id)?.mesh.root.position ?? null;
   }
 
   swing(id: number): void {

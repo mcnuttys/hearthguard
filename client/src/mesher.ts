@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { BLOCKS, Block, CHUNK_SIZE, hash2, isOpaque } from '@hearthguard/shared';
+import { BLOCKS, Block, CHUNK_SIZE, hash2, isGate, isOpaque } from '@hearthguard/shared';
 
 /** Marker for voxels in chunks that are not loaded yet: hides faces, casts no ambient occlusion. */
 export const UNKNOWN = 255;
@@ -78,9 +78,10 @@ class Buffers {
  * Face-culled mesher with per-vertex ambient occlusion and a subtle per-voxel colour jitter.
  * Input: 18^3 padded voxel array (chunk + 1-voxel border). Output: opaque and water geometries in chunk-local space.
  */
-export function buildChunkMesh(padded: Uint8Array): { opaque: THREE.BufferGeometry | null; water: THREE.BufferGeometry | null } {
-  const solid = new Buffers();
+export function buildChunkMesh(padded: Uint8Array): { opaque: THREE.BufferGeometry | null; water: THREE.BufferGeometry | null; glow: THREE.BufferGeometry | null } {
+  const lit = new Buffers();
   const water = new Buffers();
+  const glow = new Buffers();
   const S = CHUNK_SIZE;
   for (let y = 0; y < S; y++) {
     for (let z = 0; z < S; z++) {
@@ -91,7 +92,17 @@ export function buildChunkMesh(padded: Uint8Array): { opaque: THREE.BufferGeomet
           emitWater(padded, water, x, y, z);
           continue;
         }
+        if (id === Block.GATE_OPEN) {
+          emitGate(padded, lit, x, y, z, true);
+          continue;
+        }
+        if (id === Block.GATE_CLOSED) {
+          emitGate(padded, lit, x, y, z, false);
+          continue;
+        }
         const pal = PALETTE.get(id)!;
+        // Mana veins are drawn unlit so they glow in tunnels and at night.
+        const solid = BLOCKS[id]?.glow ? glow : lit;
         const jitter = 0.93 + hash2(id * 31, x * 73 + y * 19, z * 37 + y * 11) * 0.12;
         for (const f of FACES) {
           const nb = padded[pidx(x + f.n[0], y + f.n[1], z + f.n[2])]!;
@@ -121,7 +132,44 @@ export function buildChunkMesh(padded: Uint8Array): { opaque: THREE.BufferGeomet
       }
     }
   }
-  return { opaque: solid.toGeometry(), water: water.toGeometry() };
+  return { opaque: lit.toGeometry(), water: water.toGeometry(), glow: glow.toGeometry() };
+}
+
+/** Axis-aligned box (in-cell coordinates) with plain per-face shading; used for gate bars. */
+function emitBox(out: Buffers, x: number, y: number, z: number, a: [number, number, number], b: [number, number, number], rgb: number[]): void {
+  for (const f of FACES) {
+    const base = out.pos.length / 3;
+    const shade = f.kind === 'top' ? 1 : f.kind === 'bottom' ? 0.55 : f.n[0] !== 0 ? 0.8 : 0.7;
+    for (const c of f.corners) {
+      out.pos.push(x + (c[0] ? b[0] : a[0]), y + (c[1] ? b[1] : a[1]), z + (c[2] ? b[2] : a[2]));
+      out.nor.push(f.n[0], f.n[1], f.n[2]);
+      out.col.push(rgb[0]! * shade, rgb[1]! * shade, rgb[2]! * shade);
+    }
+    out.idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  }
+}
+
+/**
+ * Town Gate voxels: a portcullis of vertical bars. Locked gates fill the cell; open ones are hauled up
+ * so only a short crossbar band shows and units can walk underneath.
+ */
+function emitGate(padded: Uint8Array, out: Buffers, x: number, y: number, z: number, open: boolean): void {
+  const wood = PALETTE.get(Block.GATE_OPEN)!.side;
+  const iron = [0.12, 0.12, 0.13];
+  // Bars run across whichever horizontal axis the wall continues along.
+  const alongX = isGate(padded[pidx(x + 1, y, z)]!) || isGate(padded[pidx(x - 1, y, z)]!)
+    || (isOpaque(padded[pidx(x + 1, y, z)]!) && isOpaque(padded[pidx(x - 1, y, z)]!));
+  const y0 = open ? 0.78 : 0, y1 = 1;
+  for (let i = 0; i < 4; i++) {
+    const t = 0.06 + i * 0.25;
+    if (alongX) emitBox(out, x, y, z, [t, y0, 0.42], [t + 0.12, y1, 0.58], wood);
+    else emitBox(out, x, y, z, [0.42, y0, t], [0.58, y1, t + 0.12], wood);
+  }
+  // Iron crossbars.
+  for (const cy of open ? [0.86] : [0.2, 0.62]) {
+    if (alongX) emitBox(out, x, y, z, [0, cy, 0.4], [1, cy + 0.1, 0.6], iron);
+    else emitBox(out, x, y, z, [0.4, cy, 0], [0.6, cy + 0.1, 1], iron);
+  }
 }
 
 function emitWater(padded: Uint8Array, out: Buffers, x: number, y: number, z: number): void {

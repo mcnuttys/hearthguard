@@ -200,7 +200,10 @@ export type ServerMessage =
   | { t: 'revived'; id: number; name: string; by: string; x: number; y: number; z: number; hearth: boolean }
   | { t: 'chassis'; id: number; chassis: ChassisId }
   | { t: 'rally'; by: number; following: number[]; point: [number, number, number] | null }
-  | { t: 'cooldown'; ability: 'cleave'; readyIn: number }
+  | { t: 'cooldown'; ability: 'cleave' | 'warhorn'; readyIn: number }
+  | { t: 'warhorn'; by: number; x: number; y: number; z: number; ids: number[] }
+  | { t: 'saved'; ok: boolean; message: string }
+  | { t: 'reload'; message: string }
   | { t: 'stockpile'; stockpile: Stockpile }
   | { t: 'blueprintPlaced'; blueprint: BlueprintInstance }
   | { t: 'blueprintCompleted'; id: number }
@@ -222,12 +225,15 @@ export type ClientMessage =
   | { t: 'beam'; id: number | null }
   | { t: 'cancelBlueprint'; id: number }
   /** Mark (or unmark) harvestable blocks in a box; a single log marks its whole tree. */
-  | { t: 'harvest'; min: [number, number, number]; max: [number, number, number]; mark: boolean }
+  | { t: 'harvest'; min: [number, number, number]; max: [number, number, number]; mark: boolean; mine?: boolean }
   | { t: 'craft'; recipe: RecipeId; bench: [number, number, number] }
   | { t: 'cancelOrder'; id: number }
   /** Melee strike: a specific raider (target) or the nearest one in front. */
   | { t: 'attack'; target?: number }
   | { t: 'cleave' }
+  | { t: 'warhorn' }
+  /** Chat-style room commands: /save, /load. */
+  | { t: 'command'; text: string }
   | { t: 'bell' }
   | { t: 'chassis'; chassis: ChassisId }
   /** Toggle nearby Footmen following this Commander. */
@@ -237,7 +243,7 @@ export type ClientMessage =
   /** Hold E near a downed ally (field revive) or at the Town Hearth (reforge, 10 stone). */
   | { t: 'revive'; active: boolean }
   /** Only honoured when the server runs with HEARTHGUARD_DEBUG=1 (used by automated tests). */
-  | { t: 'debug'; cmd: 'night' | 'day' | 'damageSelf' | 'sword' | 'raiderHere' | 'freezeClock' };
+  | { t: 'debug'; cmd: 'night' | 'day' | 'damageSelf' | 'sword' | 'raiderHere' | 'freezeClock' | 'grant' };
 
 export type NoticeCode = 'INSUFFICIENT_RESOURCES' | 'BLUEPRINT_REJECTED' | 'BEAM_OUT_OF_RANGE' | 'TOWN';
 

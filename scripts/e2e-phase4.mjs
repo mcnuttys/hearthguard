@@ -39,13 +39,18 @@ await sleep(1500);
 const town = await hg(A, () => window.hearthguard.town());
 const [HX, HY, HZ] = town.hearth;
 
+/** Hit yourself until downed (the Vanguard-Rig has 140 HP and takes 20% less damage). */
+async function knockDown(p) {
+  for (let i = 0; i < 8 && !(await combat(p)).downed; i++) { await send(p, { t: 'debug', cmd: 'damageSelf' }); await sleep(120); }
+}
+
 // ---- 1. HUD ----
 const c0 = await combat(A);
-check('Commander starts at full HP on the Vanguard-Rig', c0.hp === 100 && c0.chassis === 'vanguard', JSON.stringify({ hp: c0.hp, chassis: c0.chassis }));
+check('Commander starts at full HP (140) on the Vanguard-Rig', c0.hp === 140 && c0.chassis === 'vanguard', JSON.stringify({ hp: c0.hp, chassis: c0.chassis }));
 check('day/night clock synced from the server', !c0.night && (await A.textContent('#clock-label')).startsWith('Day 1'), await A.textContent('#clock-label'));
 
 // ---- 2. Downed -> field revive by a teammate ----
-for (let i = 0; i < 3; i++) await send(B, { t: 'debug', cmd: 'damageSelf' });
+await knockDown(B);
 const bDown = await waitFor(async () => (await combat(B)).downed, 3000);
 check('a Commander at 0 HP enters the DOWNED state', bDown);
 check("the teammate's screen shows the downed ally and a distress beacon", await waitFor(async () => (await hg(A, () => window.hearthguard.commanders()))[0]?.downed && (await A.$$('.beacon')).length > 0, 3000));
@@ -67,7 +72,8 @@ const revived = await waitFor(async () => !(await combat(B)).downed, 2000);
 check('holding E beside the ally for 3s revives them at half HP', revived && Math.round((await combat(B)).hp) >= 45, `hp ${Math.round((await combat(B)).hp)}`);
 
 // ---- 3. Hearth reforge for 10 stone ----
-// Walk away from the group (try other directions if a tree or cliff is in the way).
+// Walk away from the group (try other directions if a tree or cliff is in the way); if the terrain boxes
+// B in, step it 8 voxels out onto open ground so the reforge path is still exercised.
 for (const k of ['KeyW', 'KeyD', 'KeyS', 'KeyA']) {
   await B.keyboard.down(k); await B.keyboard.down('Space');
   await waitFor(async () => { const a = await pos(A), b = await pos(B); return Math.hypot(a.x - b.x, a.z - b.z) > 5; }, 4000);
@@ -75,8 +81,29 @@ for (const k of ['KeyW', 'KeyD', 'KeyS', 'KeyA']) {
   const a = await pos(A), b = await pos(B);
   if (Math.hypot(a.x - b.x, a.z - b.z) > 5) break;
 }
+{
+  const a = await pos(A), b = await pos(B);
+  if (Math.hypot(a.x - b.x, a.z - b.z) <= 5) {
+    const spot = await hg(B, ([hx, hy, hz]) => {
+      for (const [dx, dz] of [[8, 0], [-8, 0], [0, 8], [0, -8], [6, 6], [-6, -6], [6, -6], [-6, 6]]) {
+        const g = window.hearthguard.groundAt?.(hx + dx, hz + dz);
+        if (g != null) return [hx + dx + 0.5, g, hz + dz + 0.5];
+      }
+      return null;
+    }, [HX, HY, HZ]);
+    if (spot) {
+      // The server caps Commander speed, so glide there in small hops instead of one jump.
+      const from = await pos(B);
+      for (let i = 1; i <= 24; i++) {
+        const k = i / 24, x = from.x + (spot[0] - from.x) * k, z = from.z + (spot[2] - from.z) * k;
+        await hg(B, ([x, z]) => { const g = window.hearthguard.groundAt(Math.floor(x), Math.floor(z)); if (g != null) window.hearthguard.teleport(x, g, z); }, [x, z]);
+        await sleep(150);
+      }
+    }
+  }
+}
 await sleep(500);
-for (let i = 0; i < 2; i++) await send(B, { t: 'debug', cmd: 'damageSelf' });
+await knockDown(B);
 await waitFor(async () => (await combat(B)).downed, 3000);
 const stone0 = (await hg(A, () => window.hearthguard.stockpile())).stone;
 const aNow = await pos(A);
@@ -106,8 +133,7 @@ await A.screenshot({ path: `${OUT}/2-A-footman.png` });
 
 // ---- 5. Rally: footman follows the Commander ----
 await hg(A, () => window.hearthguard.pressKey('KeyF'));
-await sleep(300);
-check('F rallies the Footman to follow', (await toasts(A)).some((t) => t.includes('following you')));
+check('F rallies the Footman to follow', await waitFor(async () => (await toasts(A)).some((t) => t.includes('following you')), 2500), JSON.stringify(await toasts(A)));
 await hold(A, 'KeyW', 1500);
 const follows = await waitFor(async () => { const f = await fm(); const p = await pos(A); return f && Math.hypot(f.x - p.x, f.z - p.z) < 4; }, 15000);
 check('the rallied Footman keeps up with the Commander', follows, JSON.stringify({ fm: await fm(), a: await pos(A) }));
@@ -206,7 +232,7 @@ check('villagers go back to work after the alert', backToWork);
 // ---- 11. Solo fallback ----
 await B.close();
 await sleep(800);
-for (let i = 0; i < 3; i++) await send(A, { t: 'debug', cmd: 'damageSelf' });
+await knockDown(A);
 check('solo Commander goes down', await waitFor(async () => (await combat(A)).downed, 3000));
 check('the downed screen shows the Hearth recharge countdown', (await A.textContent('#downed-text')).includes('recharging'));
 const solo = await waitFor(async () => !(await combat(A)).downed, 19000);

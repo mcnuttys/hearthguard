@@ -19,6 +19,8 @@
     <div id="hud-resources" class="panel">
       <span class="res"><span class="res-swatch wood"></span>Wood <b id="res-wood">0</b></span>
       <span class="res"><span class="res-swatch stone"></span>Stone <b id="res-stone">0</b></span>
+      <span class="res"><span class="res-swatch iron"></span>Iron <b id="res-iron">0</b></span>
+      <span class="res"><span class="res-swatch mana"></span>Mana <b id="res-mana">0</b></span>
       <span id="mode-label" class="dim">Explore · B to build</span>
     </div>
     <div id="hud-clock" class="panel">
@@ -34,6 +36,7 @@
       <div id="abilities">
         <span class="ab" id="ab-attack"><b>Q</b> Strike</span>
         <span class="ab" id="ab-cleave"><b>Z</b> Cleave<i id="cleave-cd"></i></span>
+        <span class="ab" id="ab-horn"><b>T</b> Warhorn<i id="horn-cd"></i></span>
         <span class="ab"><b>F</b> Rally</span>
       </div>
     </div>
@@ -60,14 +63,15 @@
       <div class="dim">Esc frees the mouse to use these buttons.</div>
     </div>
     <div id="craft-panel" class="panel hidden">
-      <div class="title">Carpenter's Workbench <span class="dim">(F to close)</span></div>
+      <div class="title"><span id="craft-title">Carpenter's Workbench</span> <span class="dim">(F to close)</span></div>
       <div id="craft-recipes"></div>
       <div class="bp-head">Order queue</div>
       <div id="craft-queue"></div>
-      <div class="dim">Orders are fulfilled by Carpenters (Workers can make the first saw).</div>
+      <div class="dim" id="craft-note">Orders are fulfilled by Carpenters (Workers can make the first saw).</div>
     </div>
     <div id="hint" class="panel hidden"></div>
     <div id="toasts"></div>
+    <input id="command" class="hidden" type="text" maxlength="64" placeholder="/save or /load" autocomplete="off" />
     <div id="hotbar"></div>
     <div id="overlay">
       <div class="card">
@@ -82,14 +86,17 @@
           <tr><td>Mouse</td><td>Look / orbit camera</td></tr>
           <tr><td>Left click</td><td>Dig block</td></tr>
           <tr><td>Right click</td><td>Place block</td></tr>
-          <tr><td>1–8</td><td>Choose block</td></tr>
+          <tr><td>1–9, 0, -, =</td><td>Choose block</td></tr>
           <tr><td>Mouse wheel</td><td>Zoom out to the strategic map and back</td></tr>
           <tr><td>Q / LMB near goblins</td><td>Strike</td></tr>
           <tr><td>Z</td><td>Vanguard Cleave + Taunt</td></tr>
           <tr><td>G</td><td>Ring the Town Bell</td></tr>
           <tr><td>F</td><td>Rally Footmen (or use a workbench you aim at)</td></tr>
           <tr><td>Hold E</td><td>Revive a downed ally / reforge at the Hearth</td></tr>
-          <tr><td>V</td><td>Switch chassis</td></tr>
+          <tr><td>V (at the Hearth)</td><td>Swap chassis: Vanguard / Mason / Steward</td></tr>
+          <tr><td>T</td><td>Vanguard Warhorn</td></tr>
+          <tr><td>M</td><td>Mine mode: drag a box into a hill</td></tr>
+          <tr><td>/</td><td>Commands: /save, /load</td></tr>
           <tr><td>B</td><td>Build mode (R rotate, C custom plan)</td></tr>
           <tr><td>E / hold LMB</td><td>Build-beam on a blueprint</td></tr>
           <tr><td>H</td><td>Harvest mode: click a tree / drag over rock</td></tr>

@@ -126,3 +126,15 @@ body.tactical canvas { cursor: crosshair; }
 .ico.hearth, .ico.bp { z-index: 1; }
 .ico.worker, .ico.carpenter, .ico.footman, .ico.raider { z-index: 2; }
 .ico.cmd, .ico.rally, .beacon { z-index: 3; }
+
+/* ---------- Phase 5 ---------- */
+.res-swatch.iron { background: #9a7f6a; }
+.res-swatch.mana { background: #5fe8ff; box-shadow: 0 0 6px #5fe8ff; }
+#horn-cd { position: absolute; left: 0; bottom: 0; height: 2px; background: #ff9a40; width: 0; }
+#command { position: fixed; bottom: 150px; left: 50%; transform: translateX(-50%); width: 320px; font-size: 15px; padding: 6px 10px; border-radius: 8px; border: 1px solid #c9a46a; background: rgba(30,20,12,0.92); color: #fff; }
+#command.hidden { display: none; }
+.ico.mason span { background: #b9bec5; }
+.ico.runesmith span { background: #9b6bff; box-shadow: 0 0 6px #9b6bff; }
+.ico.knight span { background: #ffffff; }
+.ico.archer span { background: #6fbf5a; }
+#hotbar .slot { width: 44px; }

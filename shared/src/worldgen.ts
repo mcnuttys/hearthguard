@@ -1,7 +1,7 @@
 import { Block } from './blocks';
 import { voxelIndex } from './chunk';
 import { CHUNK_SIZE, CHUNK_VOLUME, WORLD_HEIGHT } from './constants';
-import { fbm2, hash2, valueNoise2 } from './noise';
+import { fbm2, hash2, valueNoise2, valueNoise3 } from './noise';
 
 /**
  * Deterministic terraced-meadow terrain.
@@ -164,12 +164,27 @@ export class TerrainGenerator {
           else if (y < c.top) b = Block.SOIL;
           else if (y === c.top) b = c.waterTop >= 0 ? (c.top < WATER_LEVEL ? Block.SAND : Block.SOIL) : Block.GRASS;
           else if (y <= c.waterTop) b = Block.WATER;
+          if (b === Block.STONE || b === Block.SANDSTONE) b = this.ore(cx * CHUNK_SIZE + lx, y, cz * CHUNK_SIZE + lz, c.top - y, soilDepth === 0, b);
           if (b !== Block.AIR) data[voxelIndex(lx, ly, lz)] = b;
         }
       }
     }
     this.stampTrees(data, cx, cy, cz);
     return data;
+  }
+
+  /**
+   * Ore veins inside the plateaus: blue Mana-Shard veins (deeper, rarer) and Iron Ore pockets. Cliff columns let
+   * veins come right up to the rock face so players can spot them and tunnel in.
+   */
+  private ore(x: number, y: number, z: number, depth: number, cliff: boolean, rock: number): number {
+    if (depth < (cliff ? 1 : 3)) return rock;
+    const s = this.seed;
+    const mana = valueNoise3(s + 7717, x / 4.5, y / 3.5, z / 4.5);
+    if (mana > 0.915 - Math.min(depth, 20) * 0.0015) return Block.MANA_ORE;
+    const iron = valueNoise3(s + 4243, x / 3.5, y / 3, z / 3.5);
+    if (iron > 0.875) return Block.IRON_ORE;
+    return rock;
   }
 
   private stampTrees(data: Uint8Array, cx: number, cy: number, cz: number): void {

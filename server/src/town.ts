@@ -1,10 +1,13 @@
 import {
   BLOCK_COST, Block, HARVEST_YIELD, ITEM_RESOURCE, Item, Job, RECIPES, VILLAGER_NAMES, VillagerState, cellKey,
-  VILLAGER_STATS, FOOTMAN_STATS, commanderOverlapsCell, hash2, isTool, type CraftOrder, type ItemId, type JobId, type RecipeId, type ServerMessage,
+  VILLAGER_STATS, FOOTMAN_STATS, KNIGHT_STATS, ARCHER_STATS, MASON_RIG, STEWARD_RIG, MAX_CHASSIS_TIER, MINE_YIELD, RESOURCE_LIST, TOOL_PROMOTION,
+  canMine, isDiggable, isGate, isSoldier, stationOf, JOB_NAMES, ITEM_NAMES,
+  commanderOverlapsCell, hash2, isTool, type CraftOrder, type ItemId, type JobId, type RecipeId, type ServerMessage, type StationKind,
+  type ChassisId,
   type Stockpile, type TownInfo, type VillagerInfo, type VillagerTransform, type WorldItem,
 } from '@hearthguard/shared';
 import type { ActiveBlueprint, BlueprintManager } from './blueprints';
-import { Nav, NavGraph, findPath, type Cell } from './nav';
+import { Nav, NavGraph, findPath, RAIDER_CLIMB, VILLAGER_CLIMB, type Cell } from './nav';
 import type { ServerWorld } from './world';
 
 const WALK_SPEED = 3.3;
@@ -38,6 +41,10 @@ export interface Villager {
   taunt: { by: number; until: number } | null;
   repathAt: number;
   sheltered: boolean;
+  /** Raiders: stunned by a Shield Bash until. */
+  stunUntil: number;
+  /** Soldiers: Warhorn buff until. */
+  buffUntil: number;
   name: string;
   job: JobId;
   x: number; y: number; z: number; yaw: number;
@@ -47,10 +54,22 @@ export interface Villager {
   path: Cell[] | null;
   pathIdx: number;
   /** Pending path request: target + goal predicate. */
-  want: { target: Cell; goal: (x: number, y: number, z: number) => boolean; onFail?: () => void } | null;
+  want: { target: Cell; goal: (x: number, y: number, z: number) => boolean; onFail?: () => void; avoid?: (x: number, y: number, z: number) => boolean } | null;
   timer: number;
   lastProgress: number;
   lastPos: [number, number, number];
+}
+
+export interface TownSnapshot {
+  hearth: Cell;
+  stockpileCells: Cell[];
+  stations: Array<{ kind: StationKind; at: Cell }>;
+  chassisTier: number;
+  villagers: Array<{ id: number; name: string; job: JobId; x: number; y: number; z: number; hp: number; maxHp: number }>;
+  items: WorldItem[];
+  marks: string[];
+  orders: CraftOrder[];
+  next: { villager: number; item: number; order: number };
 }
 
 export interface TownHost {
@@ -61,7 +80,9 @@ export interface TownHost {
   broadcastStockpile(): void;
   /** Apply a block change through the room (broadcast, nav invalidation, blueprint completion...). */
   setBlock(x: number, y: number, z: number, b: number, by: number): void;
-  commanders(): Array<{ x: number; y: number; z: number }>;
+  commanders(): Array<{ x: number; y: number; z: number; chassis: ChassisId; downed: boolean }>;
+  /** A Rune-Core was forged: raise every Commander's chassis tier. */
+  onChassisTier(tier: number): void;
   log(msg: string): void;
 }
 
@@ -71,6 +92,11 @@ export class Town {
   hearth: Cell = [0, 0, 0];
   stockpileCells: Cell[] = [];
   readonly workbenches = new Map<string, Cell>();
+  /** Every crafting station (workbench, Mason's Workbench, Rune Forge) by cell key. */
+  readonly stations = new Map<string, { kind: StationKind; at: Cell }>();
+  /** Town Gate voxels (open or locked). */
+  readonly gates = new Set<string>();
+  chassisTier = 0;
   readonly villagers = new Map<number, Villager>();
   readonly raiders = new Map<number, Villager>();
   /** Phase 4 hook: returns true when defense logic controls this unit this tick. */
@@ -93,6 +119,46 @@ export class Town {
 
   // ---------------------------------------------------------------- setup & state
 
+  /** Everything needed to resume this town after a server restart. */
+  snapshot(): TownSnapshot {
+    return {
+      hearth: this.hearth, stockpileCells: this.stockpileCells, stations: [...this.stations.values()], chassisTier: this.chassisTier,
+      villagers: [...this.villagers.values()].map((v) => ({ id: v.id, name: v.name, job: v.job, x: v.x, y: v.y, z: v.z, hp: v.hp, maxHp: v.maxHp })),
+      items: this.itemList(), marks: [...this.marks],
+      orders: this.orders.map((o) => ({ ...o, status: 'queued' as const, villager: undefined })),
+      next: { villager: this.nextVillagerId, item: this.nextItemId, order: this.nextOrderId },
+    };
+  }
+
+  restore(s: TownSnapshot): void {
+    this.hearth = s.hearth;
+    this.stockpileCells = s.stockpileCells;
+    for (const st of s.stations) {
+      this.stations.set(cellKey(...st.at), st);
+      if (st.kind === 'workbench') this.workbenches.set(cellKey(...st.at), st.at);
+    }
+    this.chassisTier = s.chassisTier ?? 0;
+    for (const sv of s.villagers) {
+      this.villagers.set(sv.id, {
+        id: sv.id, name: sv.name, job: sv.job, x: sv.x, y: sv.y, z: sv.z, yaw: 0, hp: sv.hp, maxHp: sv.maxHp,
+        nextAttack: 0, rally: null, patrolIdx: sv.id, taunt: null, repathAt: 0, sheltered: false, stunUntil: 0, buffUntil: 0,
+        state: VillagerState.IDLE, carried: Item.NONE, task: null, path: null, pathIdx: 0, want: null, timer: 1,
+        lastProgress: Date.now(), lastPos: [sv.x, sv.y, sv.z],
+      });
+    }
+    for (const it of s.items) this.items.set(it.id, it);
+    for (const m of s.marks) this.marks.add(m);
+    this.orders = s.orders;
+    this.nextVillagerId = s.next.villager;
+    this.nextItemId = s.next.item;
+    this.nextOrderId = s.next.order;
+  }
+
+  /** Re-scan the world for Town Gates (after a restore). */
+  indexGates(cells: Iterable<[number, number, number]>): void {
+    for (const c of cells) if (isGate(this.host.world.getBlock(...c))) this.gates.add(cellKey(...c));
+  }
+
   /** Lay out the town around the spawn meadow and settle the first workers. */
   found(spawn: [number, number, number]): void {
     const sx = Math.floor(spawn[0]), sy = Math.floor(spawn[1]), sz = Math.floor(spawn[2]);
@@ -104,11 +170,15 @@ export class Town {
     const bench: Cell = [sx - 2, sy, sz - 2];
     w.setBlock(...bench, Block.WORKBENCH);
     this.workbenches.set(cellKey(...bench), bench);
+    this.stations.set(cellKey(...bench), { kind: 'workbench', at: bench });
     for (let i = 0; i < STARTING_VILLAGERS; i++) this.spawnVillager(2 + (i % 3));
   }
 
   townInfo(): TownInfo {
-    return { hearth: this.hearth, stockpile: this.stockpileCells, workbenches: [...this.workbenches.values()] };
+    return {
+      hearth: this.hearth, stockpile: this.stockpileCells, workbenches: [...this.workbenches.values()],
+      stations: [...this.stations.values()], chassisTier: this.chassisTier,
+    };
   }
 
   villagerInfo(): VillagerInfo[] {
@@ -150,7 +220,7 @@ export class Town {
         const id = this.nextVillagerId++;
         const name = VILLAGER_NAMES[(id - 1) % VILLAGER_NAMES.length]! + (id > VILLAGER_NAMES.length ? ` ${Math.ceil(id / VILLAGER_NAMES.length)}` : '');
         const v: Villager = {
-          hp: VILLAGER_STATS.maxHp, maxHp: VILLAGER_STATS.maxHp, nextAttack: 0, rally: null, patrolIdx: id, taunt: null, repathAt: 0, sheltered: false,
+          hp: VILLAGER_STATS.maxHp, maxHp: VILLAGER_STATS.maxHp, nextAttack: 0, rally: null, patrolIdx: id, taunt: null, repathAt: 0, sheltered: false, stunUntil: 0, buffUntil: 0,
           id, name, job: Job.WORKER, x: x + 0.5, y: hy + dy, z: z + 0.5, yaw: a, state: VillagerState.IDLE, carried: Item.NONE,
           task: null, path: null, pathIdx: 0, want: null, timer: 0, lastProgress: Date.now(), lastPos: [x, hy + dy, z],
         };
@@ -164,7 +234,7 @@ export class Town {
   // ---------------------------------------------------------------- player commands
 
   /** Mark or unmark harvestable blocks inside a box. A single clicked log marks its whole tree. */
-  designate(min: Cell, max: Cell, mark: boolean): void {
+  designate(min: Cell, max: Cell, mark: boolean, mine = false): void {
     const get = this.host.world.getBlock;
     const added: number[] = [], removed: number[] = [];
     let cells: Cell[] = [];
@@ -173,7 +243,7 @@ export class Town {
     for (const c of cells) {
       const k = cellKey(...c);
       if (mark) {
-        if (this.marks.size >= MAX_MARKS || this.marks.has(k) || HARVEST_YIELD[get(...c)] === undefined) continue;
+        if (this.marks.size >= MAX_MARKS || this.marks.has(k) || !this.markable(get(...c), mine)) continue;
         if (this.host.blueprints.ownerOfCell(...c)) continue;
         this.marks.add(k);
         added.push(...c);
@@ -182,8 +252,16 @@ export class Town {
     if (added.length || removed.length) this.host.broadcast({ t: 'harvestMarks', added, removed });
   }
 
+  /** Harvest marks take trees and rock; mine marks (M) take anything diggable so tunnels can be cut. */
+  private markable(b: number, mine: boolean): boolean {
+    if (!mine) return HARVEST_YIELD[b] !== undefined;
+    return isDiggable(b) && stationOf(b) === null && !isGate(b) && b !== Block.LEAVES;
+  }
+
   queueOrder(recipe: RecipeId, bench: Cell): string | null {
-    if (!this.workbenches.has(cellKey(...bench))) return 'That is not a workbench.';
+    const st = this.stations.get(cellKey(...bench));
+    if (!st) return 'That is not a crafting station.';
+    if (RECIPES[recipe].station !== st.kind) return `${RECIPES[recipe].name} is not made here.`;
     if (this.orders.length >= 12) return 'The crafting queue is full (12 orders).';
     this.orders.push({ id: this.nextOrderId++, recipe, bench, status: 'queued' });
     this.broadcastOrders();
@@ -205,14 +283,19 @@ export class Town {
   onBlockChanged(x: number, y: number, z: number, b: number): void {
     this.nav.invalidate(x, y, z);
     const k = cellKey(x, y, z);
-    if (this.marks.has(k) && HARVEST_YIELD[b] === undefined) {
+    if (this.marks.has(k) && !isDiggable(b)) {
       this.marks.delete(k);
       this.host.broadcast({ t: 'harvestMarks', added: [], removed: [x, y, z] });
     }
-    if (b === Block.WORKBENCH && !this.workbenches.has(k)) {
-      this.workbenches.set(k, [x, y, z]);
+    if (isGate(b)) this.gates.add(k);
+    else this.gates.delete(k);
+    const kind = stationOf(b);
+    if (kind && this.stations.get(k)?.kind !== kind) {
+      this.stations.set(k, { kind, at: [x, y, z] });
+      if (kind === 'workbench') this.workbenches.set(k, [x, y, z]);
       this.host.broadcast({ t: 'town', town: this.townInfo() });
-    } else if (b !== Block.WORKBENCH && this.workbenches.has(k)) {
+    } else if (!kind && this.stations.has(k)) {
+      this.stations.delete(k);
       this.workbenches.delete(k);
       const before = this.orders.length;
       this.orders = this.orders.filter((o) => cellKey(...o.bench) !== k || o.status === 'crafting');
@@ -233,11 +316,12 @@ export class Town {
     for (const r of [...this.raiders.values()]) this.control?.(r, dt, now);
     // Path requests are rationed per tick so a burst of failed searches can't stall the 20 Hz loop.
     const waiting = [...this.villagers.values(), ...this.raiders.values()].filter((v) => v.want);
+    void PATH_BUDGET;
     for (let i = 0; i < Math.min(PATHS_PER_TICK, waiting.length); i++) {
       const v = waiting[(this.pathCursor + i) % waiting.length]!;
       const want = v.want!;
       v.want = null;
-      const { path } = findPath(this.nav, [Math.floor(v.x), Math.floor(v.y + 0.05), Math.floor(v.z)], want.target, want.goal, PATH_BUDGET);
+      const { path } = findPath(this.nav, [Math.floor(v.x), Math.floor(v.y + 0.05), Math.floor(v.z)], want.target, want.goal, PATH_BUDGET, want.avoid, v.job === Job.RAIDER ? RAIDER_CLIMB : VILLAGER_CLIMB);
       if (path) { v.path = path; v.pathIdx = 1; v.lastProgress = now; }
       else if (want.onFail) want.onFail();
       else this.failTask(v, now);
@@ -246,7 +330,7 @@ export class Town {
     // Organic growth: a new settler arrives when the town's wealth outgrows its population.
     if (now - this.lastGrowth > GROWTH_INTERVAL_MS) {
       this.lastGrowth = now;
-      const wealth = this.host.stockpile.wood + this.host.stockpile.stone;
+      const wealth = this.wealth;
       if (wealth >= 15 * this.villagers.size) {
         const v = this.spawnVillager(7);
         if (v) {
@@ -327,25 +411,26 @@ export class Town {
 
   private decide(v: Villager, now: number): void {
     v.state = VillagerState.IDLE;
-    const sp = this.host.stockpile;
-    // 1. Promotion: an idle worker picks up an unclaimed Carpenter's Saw.
-    if (v.job === Job.WORKER) {
-      for (const it of this.items.values()) {
-        if ((it.item === Item.CARPENTER_SAW || it.item === Item.FOOTMAN_SWORD) && this.claim(`item:${it.id}`, v)) return this.start(v, { kind: 'promote', itemId: it.id });
-      }
+    // 1. Promotion: an idle villager picks up a tool for its next guild (saw, sword, chisel, hammer).
+    for (const it of this.items.values()) {
+      const promo = TOOL_PROMOTION[it.item];
+      if (!promo || isSoldier(promo.job) && promo.job !== Job.FOOTMAN || !promo.from.includes(v.job)) continue;
+      // Keep at least one of each crafting guild: the last Carpenter does not wander off to become a Mason, etc.
+      if (v.job !== Job.WORKER && [...this.villagers.values()].filter((o) => o.job === v.job).length <= 1) continue;
+      if (this.claim(`item:${it.id}`, v)) return this.start(v, { kind: 'promote', itemId: it.id });
     }
     // 2. Crafting: carpenters work the queue; workers may make saws while the town has no carpenter.
     const hasCarpenter = [...this.villagers.values()].some((o) => o.job === Job.CARPENTER);
     for (const o of this.orders) {
       if (o.status !== 'queued') continue;
       const r = RECIPES[o.recipe];
-      const allowed = v.job === Job.CARPENTER || (v.job === Job.WORKER && r.workerCanCraft && !hasCarpenter);
-      if (!allowed || sp.wood < r.cost.wood || sp.stone < r.cost.stone) continue;
+      const allowed = v.job === r.crafter || (v.job === Job.WORKER && r.workerCanCraft && !hasCarpenter);
+      if (!allowed || !this.canAfford(r.cost)) continue;
       if (this.claim(`order:${o.id}`, v)) return this.start(v, { kind: 'craft', orderId: o.id, phase: 'withdraw' });
     }
-    if (v.job === Job.WORKER) {
+    if (canMine(v.job)) {
       // 3. Building: the lowest unbuilt layer of each active blueprint, if the town can pay for the voxel.
-      const bp = this.pickBuildCell(v);
+      const bp = v.job === Job.WORKER ? this.pickBuildCell(v) : null;
       if (bp) return this.start(v, { kind: 'build', bp: bp.bp.id, cell: bp.cell, block: bp.block, phase: 'withdraw' });
       // 4a. Harvest designated trees / rock.
       const mark = this.nearest([...this.marks].map((k) => k.split(',').map(Number) as Cell), v, (c) => `mark:${cellKey(...c)}`);
@@ -421,7 +506,8 @@ export class Town {
     const t = v.task!;
     const bps = this.host.blueprints;
     const reach = (c: Cell, notInside = false) => (x: number, y: number, z: number) => {
-      if (notInside && x === c[0] && z === c[2] && (y === c[1] || y + 1 === c[1])) return false;
+      // Never stand in the block being worked, nor on top of it (digging your own floor drops you into the hole).
+      if (notInside && x === c[0] && z === c[2] && (y === c[1] || y + 1 === c[1] || y - 1 === c[1])) return false;
       // Never stand inside an unbuilt blueprint cell (that would block its construction).
       if (bps.ownerOfCell(x, y, z) || bps.ownerOfCell(x, y + 1, z)) return false;
       return Math.hypot(x + 0.5 - (c[0] + 0.5), y + 1.5 - (c[1] + 0.5), z + 0.5 - (c[2] + 0.5)) <= VILLAGER_REACH;
@@ -521,9 +607,22 @@ export class Town {
 
   private refundRecipe(r: RecipeId): void {
     const c = RECIPES[r].cost;
-    this.host.stockpile.wood += c.wood;
-    this.host.stockpile.stone += c.stone;
+    for (const k of RESOURCE_LIST) this.host.stockpile[k] += c[k];
     this.host.broadcastStockpile();
+  }
+
+  private canAfford(c: Stockpile): boolean {
+    return RESOURCE_LIST.every((k) => this.host.stockpile[k] >= c[k]);
+  }
+
+  get wealth(): number {
+    const s = this.host.stockpile;
+    return s.wood + s.stone + s.iron * 2 + s.mana * 3;
+  }
+
+  /** Is a Commander with this chassis close by (Mason-Rig build aura, Steward-Rig yield)? */
+  private rigNear(v: { x: number; z: number }, chassis: ChassisId, r: number): boolean {
+    return this.host.commanders().some((c) => c.chassis === chassis && !c.downed && Math.hypot(c.x - v.x, c.z - v.z) <= r);
   }
 
   // ---------------------------------------------------------------- arrivals & work
@@ -535,11 +634,10 @@ export class Town {
       case 'promote': {
         const it = this.items.get(t.itemId);
         if (!it) return this.endTask(v);
+        const promo = TOOL_PROMOTION[it.item];
+        if (!promo || !promo.from.includes(v.job)) return this.endTask(v);
         this.removeItem(it.id);
-        v.job = it.item === Item.FOOTMAN_SWORD ? Job.FOOTMAN : Job.CARPENTER;
-        if (v.job === Job.FOOTMAN) { v.maxHp = FOOTMAN_STATS.maxHp; v.hp = v.maxHp; }
-        this.host.broadcast({ t: 'villagerPromoted', id: v.id, job: v.job, name: v.name });
-        this.host.log(`${v.name} picked up a ${it.item === Item.FOOTMAN_SWORD ? 'Footman Sword and became a Footman' : "Carpenter's Saw and became a Carpenter"}`);
+        this.promote(v, promo.job, it.item);
         return this.endTask(v);
       }
       case 'haul':
@@ -561,8 +659,8 @@ export class Town {
         if (!o) return this.endTask(v);
         if (t.phase === 'withdraw') {
           const r = RECIPES[o.recipe];
-          if (sp.wood < r.cost.wood || sp.stone < r.cost.stone) return this.failTask(v, now);
-          sp.wood -= r.cost.wood; sp.stone -= r.cost.stone;
+          if (!this.canAfford(r.cost)) return this.failTask(v, now);
+          for (const k of RESOURCE_LIST) sp[k] -= r.cost[k];
           this.host.broadcastStockpile();
           o.status = 'crafting'; o.villager = v.id;
           this.broadcastOrders();
@@ -573,7 +671,8 @@ export class Town {
         t.phase = 'work';
         v.state = VillagerState.CRAFTING;
         v.yaw = Math.atan2(o.bench[0] + 0.5 - v.x, o.bench[2] + 0.5 - v.z);
-        v.timer = RECIPES[o.recipe].seconds;
+        // Steward-Rig: town-wide crafting speed while a Steward is online.
+        v.timer = RECIPES[o.recipe].seconds / (this.host.commanders().some((c) => c.chassis === 'steward') ? STEWARD_RIG.craftSpeedMult : 1);
         return;
       }
       case 'build': {
@@ -591,7 +690,7 @@ export class Town {
         t.phase = 'work';
         v.state = VillagerState.BUILDING;
         v.yaw = Math.atan2(t.cell[0] + 0.5 - v.x, t.cell[2] + 0.5 - v.z);
-        v.timer = 0.7;
+        v.timer = this.rigNear(v, 'mason', MASON_RIG.auraRadius) ? 0.7 / MASON_RIG.auraBuildMult : 0.7;
         return;
       }
       case 'harvest':
@@ -616,7 +715,12 @@ export class Town {
         const o = this.orders.find((o) => o.id === t.orderId);
         if (!o) return this.endTask(v);
         const r = RECIPES[o.recipe];
-        for (let i = 0; i < r.count; i++) this.dropItem(r.output, o.bench[0] + 0.5, o.bench[1], o.bench[2] + 0.5, true);
+        if (r.output === Item.RUNE_CORE) {
+          // Rune-Cores are slotted straight into the Hearth's chassis bay.
+          this.chassisTier = Math.min(MAX_CHASSIS_TIER, this.chassisTier + 1);
+          this.host.onChassisTier(this.chassisTier);
+          this.host.broadcast({ t: 'town', town: this.townInfo() });
+        } else for (let i = 0; i < r.count; i++) this.dropItem(r.output, o.bench[0] + 0.5, o.bench[1], o.bench[2] + 0.5, true);
         this.orders = this.orders.filter((x) => x !== o);
         this.broadcastOrders();
         this.host.log(`${v.name} crafted ${r.name}`);
@@ -636,16 +740,18 @@ export class Town {
       case 'harvest': {
         const [x, y, z] = t.cell;
         const b = get(x, y, z);
-        const yieldItem = HARVEST_YIELD[b];
-        if (yieldItem === undefined || !this.marks.has(cellKey(x, y, z))) return this.endTask(v);
+        const yieldItem = MINE_YIELD[b];
+        if (!isDiggable(b) || !this.marks.has(cellKey(x, y, z))) return this.endTask(v);
         let drops: Array<[number, number, number]> = [];
         if (b === Block.LOG) drops = this.fellTree(t.cell);
         else {
           this.unmark(x, y, z);
           this.host.setBlock(x, y, z, Block.AIR, -v.id);
-          drops = [[x, y, z]];
+          if (yieldItem !== undefined) drops = [[x, y, z]];
+          // Steward-Rig nearby: double yield.
+          if (drops.length && this.rigNear(v, 'steward', 12)) drops.push([x, y, z]);
         }
-        const ids = drops.map(([dx, dy, dz]) => this.dropItem(yieldItem, dx + 0.5, dy, dz + 0.5));
+        const ids = drops.map(([dx, dy, dz]) => this.dropItem(yieldItem ?? Item.STONE, dx + 0.5, dy, dz + 0.5));
         // Carry one straight back to the stockpile.
         this.release(v);
         const first = ids.find((id) => id !== null);
@@ -702,6 +808,26 @@ export class Town {
       const a = (i / logs.length) * Math.PI * 2;
       return [Math.floor(base[0] + Math.cos(a) * 1.6), base[1] + 1, Math.floor(base[2] + Math.sin(a) * 1.6)] as Cell;
     });
+  }
+
+  /** Change a villager's guild (tool pickup), adjusting its health pool. */
+  promote(v: Villager, job: JobId, tool: ItemId): void {
+    v.job = job;
+    const stats = job === Job.FOOTMAN ? FOOTMAN_STATS : job === Job.KNIGHT ? KNIGHT_STATS : job === Job.ARCHER ? ARCHER_STATS : VILLAGER_STATS;
+    const frac = v.hp / v.maxHp;
+    v.maxHp = stats.maxHp;
+    v.hp = Math.max(1, Math.round(stats.maxHp * Math.max(frac, 0.8)));
+    this.host.broadcast({ t: 'villagerPromoted', id: v.id, job, name: v.name });
+    this.host.log(`${v.name} picked up a ${ITEM_NAMES[tool]} and became a ${JOB_NAMES[job]}`);
+  }
+
+  /** Claim an item for a unit outside the task system (soldiers fetching gear). */
+  claimItem(id: number, v: Villager): boolean {
+    return this.claim(`item:${id}`, v);
+  }
+
+  releaseClaims(v: Villager): void {
+    this.release(v);
   }
 
   // ---------------------------------------------------------------- items

@@ -11,6 +11,7 @@ interface ClientChunk {
   data: Uint8Array;
   opaque: THREE.Mesh | null;
   water: THREE.Mesh | null;
+  glow?: THREE.Mesh | null;
   dirty: boolean;
 }
 
@@ -20,6 +21,8 @@ export class ClientWorld {
   private readonly dirty = new Set<ClientChunk>();
   readonly group = new THREE.Group();
   readonly terrainMaterial = new THREE.MeshLambertMaterial({ vertexColors: true });
+  /** Unlit: mana veins glow in the dark. */
+  readonly glowMaterial = new THREE.MeshBasicMaterial({ vertexColors: true });
   readonly waterMaterial = new THREE.MeshLambertMaterial({
     vertexColors: true, transparent: true, opacity: 0.72, depthWrite: false, side: THREE.DoubleSide,
   });
@@ -116,7 +119,7 @@ export class ClientWorld {
     c.dirty = false;
     if (!this.chunks.has(chunkKey(c.cx, c.cy, c.cz))) return;
     this.fillPadded(c);
-    const { opaque, water } = buildChunkMesh(this.padded);
+    const { opaque, water, glow } = buildChunkMesh(this.padded);
     this.disposeMeshes(c);
     const ox = c.cx * CHUNK_SIZE, oy = c.cy * CHUNK_SIZE, oz = c.cz * CHUNK_SIZE;
     if (opaque) {
@@ -127,6 +130,13 @@ export class ClientWorld {
       c.opaque.matrixAutoUpdate = false;
       c.opaque.updateMatrix();
       this.group.add(c.opaque);
+    }
+    if (glow) {
+      c.glow = new THREE.Mesh(glow, this.glowMaterial);
+      c.glow.position.set(ox, oy, oz);
+      c.glow.matrixAutoUpdate = false;
+      c.glow.updateMatrix();
+      this.group.add(c.glow);
     }
     if (water) {
       c.water = new THREE.Mesh(water, this.waterMaterial);
@@ -140,12 +150,12 @@ export class ClientWorld {
   }
 
   private disposeMeshes(c: ClientChunk): void {
-    for (const m of [c.opaque, c.water]) {
+    for (const m of [c.opaque, c.water, c.glow]) {
       if (!m) continue;
       this.group.remove(m);
       m.geometry.dispose();
     }
-    c.opaque = c.water = null;
+    c.opaque = c.water = c.glow = null;
   }
 
   /** Copy the chunk plus a 1-voxel border from its 26 neighbours into an 18^3 array. */

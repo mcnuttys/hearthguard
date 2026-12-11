@@ -15,6 +15,15 @@ export const Block = {
   HEARTH: 12,
   WORKBENCH: 13,
   STOCKPILE: 14,
+  IRON_ORE: 15,
+  MANA_ORE: 16,
+  REINFORCED: 17,
+  /** Town Gate, open: friendly units walk through, goblins must smash it. */
+  GATE_OPEN: 18,
+  /** Town Gate, locked while the Town Bell is ringing: solid for everyone. */
+  GATE_CLOSED: 19,
+  MASON_BENCH: 20,
+  RUNE_FORGE: 21,
 } as const;
 export type BlockId = (typeof Block)[keyof typeof Block];
 
@@ -30,6 +39,8 @@ export interface BlockInfo {
   bottom: number;
   /** Optional second side colour used for the lower half of side faces (gradient). */
   sideLow?: number;
+  /** Rendered unlit so it glows in the dark (mana veins, forge). */
+  glow?: boolean;
 }
 
 const info = (name: string, solid: boolean, opaque: boolean, top: number, side = top, bottom = side, sideLow?: number): BlockInfo =>
@@ -51,7 +62,19 @@ export const BLOCKS: Record<number, BlockInfo> = {
   [Block.HEARTH]: info('Town Hearth', true, true, 0x5a4a44, 0x6e5e55, 0x5a4a44),
   [Block.WORKBENCH]: info("Carpenter's Workbench", true, true, 0xc79a5e, 0x7a5230, 0x5e3f24),
   [Block.STOCKPILE]: info('Stockpile Pad', true, true, 0xb89464, 0x8a6a44, 0x5b3a24),
+  [Block.IRON_ORE]: info('Iron Ore', true, true, 0x8a817a, 0x857a70, 0x7a7068),
+  [Block.MANA_ORE]: { ...info('Mana-Shard Vein', true, true, 0x5fe8ff, 0x46c8f0, 0x3aa8d8), glow: true },
+  [Block.REINFORCED]: info('Reinforced Stone', true, true, 0x7d8590, 0x6b737d, 0x5d646d),
+  [Block.GATE_OPEN]: info('Town Gate (open)', false, false, 0x6b4a2c, 0x5a3c22, 0x4a3018),
+  [Block.GATE_CLOSED]: info('Town Gate (locked)', true, false, 0x4a3a2c, 0x3e3026, 0x3a2c20),
+  [Block.MASON_BENCH]: info("Mason's Workbench", true, true, 0xa9a39a, 0x6f6a63, 0x5d5852),
+  [Block.RUNE_FORGE]: { ...info('Rune Forge', true, true, 0x3a3440, 0x4a4252, 0x2e2a33), glow: false },
 };
+
+/** Gate voxels, in either state. */
+export const isGate = (id: number): boolean => id === Block.GATE_OPEN || id === Block.GATE_CLOSED;
+/** Crafting stations (each has its own recipe list). */
+export const isStation = (id: number): boolean => id === Block.WORKBENCH || id === Block.MASON_BENCH || id === Block.RUNE_FORGE;
 
 export const isSolid = (id: number): boolean => BLOCKS[id]?.solid ?? false;
 export const isOpaque = (id: number): boolean => BLOCKS[id]?.opaque ?? false;
@@ -66,7 +89,16 @@ export const PLACEABLE: readonly number[] = [
   Block.LEAVES,
   Block.GRASS,
   Block.WORKBENCH,
+  Block.MASON_BENCH,
+  Block.RUNE_FORGE,
+  Block.REINFORCED,
+  Block.GATE_OPEN,
 ];
+
+/** Blocks the town must have a Mason to place ("Masons know how to cut and hang them"). */
+export const NEEDS_MASON: readonly number[] = [Block.MASON_BENCH, Block.REINFORCED, Block.GATE_OPEN];
+/** Blocks that need a Runesmith in town. */
+export const NEEDS_RUNESMITH: readonly number[] = [Block.RUNE_FORGE];
 
 /** Blocks that can be dug. */
 export const isDiggable = (id: number): boolean =>
