@@ -182,6 +182,9 @@ check('Workers construct the whole tower block-by-block (no Commander beam used)
 check('Workers climbed the scaffolding to build upper storeys', climbed, `highest villager near the tower: ${maxY.toFixed(1)} above its base`);
 check('villager construction goes bottom-to-top', orderOk);
 check('scaffolding cleared when the villagers finish', (await hg(B, () => window.hearthguard.scaffoldCount())) === 0);
+// Nobody may be left stranded on top of the finished tower.
+const down = await waitFor(async () => (await vill(B)).every((v) => v.y < TY + 2 || Math.hypot(v.x - (TX + 1), v.z - (TZ + 1)) > 3), 20000);
+check('no villager is left stranded on the finished tower', down, JSON.stringify((await vill(B)).map((v) => [v.name, +(v.y - TY).toFixed(1)])));
 await sleep(500);
 await B.screenshot({ path: `${OUT}/5-B-tower-built.png` });
 await hg(A, () => window.hearthguard.setCamera(Math.PI * 0.8, 0.55, 14));

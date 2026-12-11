@@ -73,3 +73,11 @@ test('invalidation rebuilds only touched chunks lazily', () => {
   assert.equal(nav.node(1, 11, 1), Nav.NONE);
   assert.equal(nav.node(1, 12, 1), Nav.WALKABLE);
 });
+
+test('villagers can hop down from a roof once its scaffolding is gone (but never climb back up)', () => {
+  const solid = [...floor(0, 6, 10, 0, 0)];
+  for (let y = 11; y <= 16; y++) solid.push([3, y, 0]); // a 6-high pillar; its top is a "roof" at y=17
+  const { nav } = world(solid);
+  assert.ok(findPath(nav, [3, 17, 0], [0, 11, 0], at([0, 11, 0])).path, 'drop off the pillar');
+  assert.equal(findPath(nav, [0, 11, 0], [3, 17, 0], at([3, 17, 0])).path, null, 'cannot climb a pillar without scaffolding');
+});

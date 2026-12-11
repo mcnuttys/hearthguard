@@ -19,7 +19,7 @@ export class NavGraph {
 
   constructor(private readonly get: BlockGetter, private readonly isScaffold: (x: number, y: number, z: number) => boolean) {}
 
-  private passable(x: number, y: number, z: number): boolean {
+  passable(x: number, y: number, z: number): boolean {
     const b = this.get(x, y, z);
     return !isSolid(b) && b !== Block.WATER;
   }
@@ -70,6 +70,13 @@ export class NavGraph {
       else if (this.node(nx, y + 1, nz) && this.passable(x, y + 2, z)) out.push([nx, y + 1, nz, 1.4]);
       // Step down one voxel: the cell beside us (and its headroom) must be open.
       else if (this.passable(nx, y, nz) && this.passable(nx, y + 1, nz) && this.node(nx, y - 1, nz)) out.push([nx, y - 1, nz, 1.2]);
+      // Hop down off a ledge (up to MAX_DROP voxels), e.g. off a finished roof once scaffolding is gone. One-way.
+      else if (this.passable(nx, y, nz) && this.passable(nx, y + 1, nz)) {
+        for (let d = 2; d <= MAX_DROP; d++) {
+          if (!this.passable(nx, y - d + 1, nz)) break;
+          if (this.node(nx, y - d, nz)) { out.push([nx, y - d, nz, 2 + d]); break; }
+        }
+      }
     }
     // Diagonals on flat ground, without cutting corners.
     for (const [dx, dz] of DIAG) {
@@ -83,6 +90,7 @@ export class NavGraph {
   }
 }
 
+const MAX_DROP = 12;
 const DIRS4 = [[1, 0], [-1, 0], [0, 1], [0, -1]] as const;
 const DIAG = [[1, 1], [1, -1], [-1, 1], [-1, -1]] as const;
 

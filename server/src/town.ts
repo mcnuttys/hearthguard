@@ -240,6 +240,15 @@ export class Town {
   }
 
   private updateVillager(v: Villager, dt: number, now: number): void {
+    // Standing on nothing (e.g. scaffolding cleared under a climber): fall to the ground below.
+    if (!v.path && this.nav.node(Math.floor(v.x), Math.round(v.y), Math.floor(v.z)) === Nav.NONE) {
+      const x = Math.floor(v.x), z = Math.floor(v.z);
+      let ground = Math.round(v.y) - 1;
+      while (ground > 1 && this.nav.passable(x, ground - 1, z) && this.nav.node(x, ground, z) === Nav.NONE) ground--;
+      v.y = Math.max(ground, v.y - 12 * dt);
+      if (v.y > ground) return;
+      v.y = ground;
+    }
     if (!v.task) this.decide(v, now);
     if (!v.task) return;
     if (v.want) return; // waiting for a path
