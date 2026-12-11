@@ -37,7 +37,7 @@ float hgHash13(vec3 p) { p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); retu
 vec3 col = vColor;
 float mask = vFx.x;
 float b1 = hgBit(mask, 1.0), b2 = hgBit(mask, 2.0), b4 = hgBit(mask, 4.0), b8 = hgBit(mask, 8.0);
-float grassSide = hgBit(mask, 16.0), flatF = hgBit(mask, 32.0), plank = hgBit(mask, 64.0), brick = hgBit(mask, 128.0), bark = hgBit(mask, 256.0);
+float grassSide = hgBit(mask, 16.0), flatF = hgBit(mask, 32.0), plank = hgBit(mask, 64.0), brick = hgBit(mask, 128.0), bark = hgBit(mask, 256.0), strata = hgBit(mask, 512.0);
 vec3 an = abs(vONormal);
 vec3 cell = floor(vWPos - vONormal * 0.5);
 vec3 lp = clamp(vWPos - cell, 0.0, 1.0);
@@ -90,6 +90,15 @@ if (bark > 0.5) {
     float h = an.x > 0.5 ? lp.z : lp.x;
     col *= 0.82 + 0.22 * hgHash13(vec3(floor(h * 6.0), floor(lp.y * 2.0 + hgHash13(vec3(floor(h * 6.0), cell.xz)) ), cell.x + cell.z));
   }
+}
+// Cliff strata: soft horizontal bands that wander a little along the face, plus the odd embedded pebble.
+if (strata > 0.5 && an.y < 0.5) {
+  float hz = an.x > 0.5 ? vWPos.z : vWPos.x;
+  float yy = vWPos.y + 0.18 * sin(hz * 0.7) + 0.1 * sin(hz * 1.9 + cell.y);
+  float band = fract(yy * 0.5);
+  col *= mix(0.86, 1.06, smoothstep(0.35, 0.65, band));
+  vec3 pc = floor(vec3(hz * 4.0, vWPos.y * 4.0, cell.x + cell.z));
+  col *= mix(1.0, 1.22, step(0.93, hgHash13(pc)));
 }
 col *= mix(0.62, 1.0, seam);
 vec3 q = floor(lp * 7.999) * (1.0 - an) + cell * 8.0;

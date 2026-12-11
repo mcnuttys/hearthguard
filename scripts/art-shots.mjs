@@ -39,15 +39,15 @@ const shot = async (name, yaw, pitch, dist, settle = 1200) => {
   await page.screenshot({ path: `${OUT}/${name}.png` });
   console.log('shot', name, JSON.stringify(await page.evaluate(() => window.hearthguard.state().fps)));
 };
-await shot('1-town-close', Math.PI * 1.75, 0.62, 12);
-await shot('2-town-wide', Math.PI * 0.25, 0.7, 24);
+await shot('1-town-close', Math.PI * 1.75, 0.8, 13);
+await shot('2-town-wide', Math.PI * 0.25, 0.85, 26);
 await sleep(12000);
-await shot('3-building', Math.PI * 1.3, 0.6, 17);
+await shot('3-building', Math.PI * 1.3, 0.75, 18);
 // Character close-up: walk the Commander next to the hearth and frame the villagers around it.
 await page.evaluate(([x, y, z]) => window.hearthguard.teleport(x - 1.5, y + 1, z - 1.5), h);
 await sleep(1500);
 await shot('4-characters', Math.PI * 1.75, 0.3, 6.5, 1500);
 await page.evaluate(() => window.hearthguard.send({ t: 'debug', cmd: 'night' }));
 await sleep(4000);
-await shot('5-night', Math.PI * 1.75, 0.55, 15, 1500);
+await shot('5-night', Math.PI * 1.75, 0.8, 16, 1500);
 await browser.close();

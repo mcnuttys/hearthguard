@@ -61,11 +61,12 @@ const occludes = (id: number) => id !== UNKNOWN && isOpaque(id);
 export const FX_GRASS_SIDE = 16;
 /** Faces drawn flat (decorations, gate bars): no bevel, no grain. */
 export const FX_FLAT = 32;
-const FX_PLANK = 64, FX_BRICK = 128, FX_BARK = 256;
+const FX_PLANK = 64, FX_BRICK = 128, FX_BARK = 256, FX_STRATA = 512;
 const PATTERN: Record<number, number> = {
   [Block.PLANKS]: FX_PLANK, [Block.WORKBENCH]: FX_PLANK, [Block.STOCKPILE]: FX_PLANK,
   [Block.COBBLE]: FX_BRICK, [Block.REINFORCED]: FX_BRICK, [Block.HEARTH]: FX_BRICK, [Block.MASON_BENCH]: FX_BRICK,
   [Block.LOG]: FX_BARK,
+  [Block.SOIL]: FX_STRATA, [Block.STONE]: FX_STRATA, [Block.SANDSTONE]: FX_STRATA, [Block.GRASS]: FX_STRATA,
 };
 
 class Buffers {

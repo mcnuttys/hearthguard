@@ -2,9 +2,10 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { CHASSIS_INFO, type ChassisId } from '@hearthguard/shared';
 import { glowSprite } from './glow';
+import { addVoxelGrain } from './voxelGrain';
 
 /** Shared geometries/materials so every Commander re-uses the same GPU buffers. Rounded edges read as carved stone. */
-const rb = (w: number, h: number, d: number, r: number) => new RoundedBoxGeometry(w, h, d, 2, r);
+const rb = (w: number, h: number, d: number, r: number) => new RoundedBoxGeometry(w, h, d, 1, r * 0.35);
 const GEO = {
   leg: rb(0.32, 0.64, 0.36, 0.09).translate(0, -0.32, 0),
   foot: rb(0.36, 0.14, 0.44, 0.05).translate(0, -0.6, 0.04),
@@ -19,9 +20,9 @@ const GEO = {
   moss: rb(0.42, 0.08, 0.36, 0.04),
   mossSmall: rb(0.2, 0.06, 0.22, 0.03),
 };
-const STONE = new THREE.MeshLambertMaterial({ color: 0x9c9083 });
-const STONE_DARK = new THREE.MeshLambertMaterial({ color: 0x766a5e });
-const MOSS = new THREE.MeshLambertMaterial({ color: 0x6f9e3e });
+const STONE = addVoxelGrain(new THREE.MeshLambertMaterial({ color: 0x9c9083 }), 0.08, 0.14);
+const STONE_DARK = addVoxelGrain(new THREE.MeshLambertMaterial({ color: 0x766a5e }), 0.08, 0.14);
+const MOSS = addVoxelGrain(new THREE.MeshLambertMaterial({ color: 0x6f9e3e }), 0.08, 0.14);
 const RUNE = new THREE.MeshLambertMaterial({ color: 0x7ff6ff, emissive: 0x3fd8ff, emissiveIntensity: 1.6 });
 
 export interface CommanderMesh {

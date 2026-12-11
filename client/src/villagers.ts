@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { addVoxelGrain } from './voxelGrain';
 import { Item, JOB_NAMES, Job, TICK_MS, VillagerState, type VillagerInfo, type VillagerTransform } from '@hearthguard/shared';
 
 const INTERP_DELAY_MS = 110;
@@ -41,7 +42,7 @@ type PartName = 'legL' | 'legR' | 'bootL' | 'bootR' | 'collar' | 'mouth' | 'buck
 interface PartDef { geo: THREE.BufferGeometry; pivot: [number, number, number]; offset: [number, number, number] }
 
 /** Soft-cornered box: the chunky, hand-carved look comes mostly from these rounded edges. */
-const rb = (w: number, h: number, d: number, r = 0.05) => new RoundedBoxGeometry(w, h, d, 2, Math.min(r, w / 2 - 0.001, h / 2 - 0.001, d / 2 - 0.001));
+const rb = (w: number, h: number, d: number, r = 0.05) => new RoundedBoxGeometry(w, h, d, 1, Math.min(r * 0.3, w / 2 - 0.001, h / 2 - 0.001, d / 2 - 0.001));
 const merged = (...parts: THREE.BufferGeometry[]) => mergeGeometries(parts.map((g) => (g.index ? g.toNonIndexed() : g)))!;
 
 // Big-headed, short-legged proportions (feet at y=0, facing +Z): legs 0.26, body 0.4, head 0.52.
@@ -96,7 +97,7 @@ export class VillagerRenderer {
 
   constructor() {
     for (const [name, def] of Object.entries(PARTS) as Array<[PartName, PartDef]>) {
-      const mat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+      const mat = addVoxelGrain(new THREE.MeshLambertMaterial({ color: 0xffffff }), 0.0625, 0.12);
       const mesh = new THREE.InstancedMesh(def.geo, mat, CAPACITY);
       mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(CAPACITY * 3), 3);
       mesh.count = 0;

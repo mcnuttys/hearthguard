@@ -49,8 +49,8 @@ export class LocalCommander {
 /** Smooth third-person orbit camera that follows the Commander and avoids clipping into terrain. */
 export class FollowCamera {
   yaw = Math.PI; // orbit angle around the Commander
-  pitch = 0.62; // radians above horizontal: a raised, diorama-style view
-  distance = 12;
+  pitch = 0.8; // radians above horizontal: a raised, diorama-style view
+  distance = 13;
   /** Strategic zoom 0 (over the shoulder) .. 1 (high top-down tactical view), eased toward zoomTarget. */
   zoom = 0;
   zoomTarget = 0;
